@@ -12,7 +12,7 @@ import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 import { loadVnScenes, loadVnSprites, type VnAssetLayout } from "@/lib/vn-asset-storage";
 import { analyzeSceneImage } from "@/lib/scene-image-analysis";
 import { generateImageFromConfiguredApi, resolveConfiguredImageGenerationSettings } from "@/lib/image-generation-service";
-import { FACING_IMAGE_LOCATIONS, FACING_MEDIA_ACCEPT, FACING_REACTIONS, facingAssetLocation, facingId, facingMediaType,
+import { FACING_IMAGE_LOCATIONS, FACING_MEDIA_ACCEPT, FACING_REACTIONS, facingId, facingMediaType, facingPortraitAllowedInScene,
   groupFacingScenes, loadFacingSettings, saveFacingSettings, replaceFacingAssetMedia, FACING_SHARED_CHARACTER_ID, saveFacingAsset, setFacingAssetMotion, setFacingScenePortraits, updateFacingAsset,
   type FacingAsset, type FacingSceneGroup } from "@/lib/facing-storage";
 import { FacingMedia, FacingStage, useFacingMediaUrl } from "./facing-stage";
@@ -32,7 +32,7 @@ function PortraitFolders({ assets, open, selection, select, prefix = "" }: { ass
 }
 export function FacingAssets({ character, assets, groups, onBack, onChange, onDelete, initialAssetId }: { initialAssetId?:string; character: Character; assets: FacingAsset[]; groups: FacingSceneGroup[]; onBack: () => void; onChange: () => void; onDelete: (ids: readonly string[]) => Promise<void> }) {
   const [draft, setDraft] = useState<Draft>();
-  const [binding, setBinding] = useState<{ location: string; ids: string[] }>();
+  const [binding, setBinding] = useState<{ locations: string[]; ids: string[]; batch: boolean }>();
   const [legacy, setLegacy] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [selected, setSelected] = useState(new Set<string>()), [deleting, setDeleting] = useState<string[]>();
   const [referenceMode, setReferenceMode] = useState<"none" | "character" | "avatar">("avatar");
@@ -40,6 +40,8 @@ export function FacingAssets({ character, assets, groups, onBack, onChange, onDe
   const [importing, setImporting] = useState<"vn" | "dwelling">(), [dwelling, setDwelling] = useState<{ name: string; blob: Blob }[]>([]);
   const control = useRef<AbortController | null>(null);
   const sprites = assets.filter(item => item.category === "portrait" && item.composition !== "full" && !item.generated);
+  const sceneGroups = groups.filter(group => group.backdrop);
+  const selectedScenes = sceneGroups.filter(group => group.assets.some(asset => asset.category === "scene" && selected.has(asset.id)));
   const old = assets.filter(item => item.composition === "full" && !item.generated);
   const generated = assets.filter(item => item.generated);
   const editedUrl = useFacingMediaUrl(draft?.asset, true);
@@ -103,16 +105,55 @@ export function FacingAssets({ character, assets, groups, onBack, onChange, onDe
   async function importMedia(mediaId: string, name: string) {
     await run(async () => { const url = await getThemeAssetDataUrl(mediaId); if (!url) throw new Error("原素材不存在。"); loadCandidate(await (await fetch(url)).blob(), name); });
   }
+  function openBinding(scenes: FacingSceneGroup[], batch = false) {
+    setError("");
+    const common = sprites.filter(asset => scenes.every(group =>
+      facingPortraitAllowedInScene(asset, group.name, group.backdrop?.portraitIds)));
+    setBinding({ locations: scenes.map(group => group.name), ids: common.map(asset => asset.id), batch });
+  }
+
+  async function saveBinding() {
+    if (!binding || (binding.batch && !binding.ids.length)) return;
+    await run(async () => {
+      await setFacingScenePortraits(character.id, binding.locations, binding.ids);
+      if (binding.batch) {
+        const applied = new Set(sceneGroups.filter(group => binding.locations.includes(group.name))
+          .flatMap(group => group.assets.filter(asset => asset.category === "scene").map(asset => asset.id)));
+        setSelected(current => new Set([...current].filter(id => !applied.has(id))));
+      }
+      setBinding(undefined);
+      onChange();
+    });
+  }
+
   function select(id: string) { setSelected(current => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; }); }
   if (legacy) return <FacingLegacyAssets character={character} assets={old} groups={groupFacingScenes(old)} onBack={() => setLegacy(false)} onChange={onChange} onDelete={onDelete} />;
   const url = draft?.candidate?.url ?? editedUrl, type = draft?.candidate?.mediaType ?? draft?.asset?.motionMediaType ?? draft?.asset?.mediaType ?? "image/png";
   return <>
-    <header className="facing-header"><button className="facing-back" aria-label="返回" disabled={busy} onClick={() => draft ? (setDraft(undefined), setImporting(undefined), setError("")) : onBack()}>‹</button><h1>{draft ? draft.category === "scene" ? "场景背景" : "立绘素材" : "素材库"}</h1></header>
-    <main className="facing-scroll facing-assets-scroll">
+    <header className="facing-header" inert={!!binding}><button className="facing-back" aria-label="返回" disabled={busy} onClick={() => draft ? (setDraft(undefined), setImporting(undefined), setError("")) : onBack()}>‹</button><h1>{draft ? draft.category === "scene" ? "场景背景" : "立绘素材" : "素材库"}</h1></header>
+    <main className="facing-scroll facing-assets-scroll" inert={!!binding}>
       {!draft ? <>
         <section className="facing-material-group"><div className="facing-row"><h2>场景素材</h2><button className="facing-small" onClick={() => open(undefined, "scene")}><Plus size={15} />添加场景背景</button></div>
-          <p className="facing-auto-help">背景只在切换场所时改变；为每个场所选择可复用的立绘。</p>
-          <div className="facing-scene-rail" aria-label="场景素材，左右滑动">{groups.filter(group => group.backdrop).map(group => <section key={group.name} className="facing-material-group facing-scene-card"><div className="facing-row"><h3>{group.name}</h3><button className="facing-small" onClick={() => setBinding({ location: group.name, ids: group.backdrop!.portraitIds ?? sprites.map(item => item.id) })}>可用立绘 · {group.backdrop!.portraitIds?.length ?? sprites.length}</button></div><div className="facing-grid facing-asset-rail">{group.assets.filter(item => item.category === "scene").map(asset => <Tile key={asset.id} asset={asset} onOpen={() => open(asset)} selected={selected.has(asset.id)} onSelect={() => select(asset.id)} />)}</div></section>)}</div>
+          <p className="facing-auto-help">勾选多个场景，可以统一设置可用立绘。</p>
+          {sceneGroups.length > 0 && <div className="facing-row facing-scene-bulk">
+            <span role="status">已选 {selectedScenes.length} 个场景</span>
+            <button type="button" className="facing-small" disabled={busy || !selectedScenes.length}
+              onClick={() => openBinding(selectedScenes, true)}>批量设置可用立绘</button>
+          </div>}
+          <div className="facing-scene-rail" aria-label="场景素材，左右滑动">
+            {sceneGroups.map(group => <section key={group.name} className="facing-material-group facing-scene-card">
+              <div className="facing-row">
+                <h3>{group.name}</h3>
+                <button type="button" className="facing-small" disabled={busy} onClick={() => openBinding([group])}>
+                  可用立绘 · {sprites.filter(asset => facingPortraitAllowedInScene(asset, group.name, group.backdrop?.portraitIds)).length}
+                </button>
+              </div>
+              <div className="facing-grid facing-asset-rail">
+                {group.assets.filter(asset => asset.category === "scene").map(asset =>
+                  <Tile key={asset.id} asset={asset} onOpen={() => open(asset)} selected={selected.has(asset.id)} onSelect={() => select(asset.id)}/>)}
+              </div>
+            </section>)}
+          </div>
           {!assets.some(item => item.category === "scene") && <p className="facing-empty">上传一张背景，再选择这个场所可使用的立绘。</p>}
         </section>
         <section className="facing-material-group"><div className="facing-row"><h2>立绘素材</h2><button className="facing-small" onClick={() => open()}><Plus size={15} />上传立绘／GIF／动图</button></div>
@@ -161,9 +202,34 @@ export function FacingAssets({ character, assets, groups, onBack, onChange, onDe
         <button className="facing-primary" disabled={busy} onClick={() => void save()}>保存素材</button>
         {draft.asset && <div className="facing-choices"><button className="facing-small" onClick={() => void run(async () => { const source = await getThemeAssetDataUrl(draft.asset!.mediaId); if (!source) throw new Error("原图不存在。"); const blob = await (await fetch(source)).blob(); await downloadFile(blob, `${draft.name}.${blob.type.split("/")[1] || "png"}`); })}>下载原素材</button><button className="facing-small facing-delete" onClick={() => setDeleting([draft.asset!.id])}>删除素材</button></div>}
       </div>}
-      {busy && <p role="status">处理中…<button className="facing-small" onClick={() => control.current?.abort()}>停止</button></p>}{error && <p className="facing-error" role="alert">{error}</p>}
+      {busy && <p role="status">处理中…<button className="facing-small" onClick={() => control.current?.abort()}>停止</button></p>}{error && !binding && <p className="facing-error" role="alert">{error}</p>}
     </main>
-    {binding && <div className="facing-overlay"><section className="facing-sheet" role="dialog" aria-label="场所可用立绘"><header><h2>{binding.location} · 可用立绘</h2><button disabled={busy} onClick={() => setBinding(undefined)}>取消</button></header><div className="facing-scroll">{sprites.map(asset => <label key={asset.id} className="fmap-check"><input type="checkbox" checked={binding.ids.includes(asset.id)} onChange={event => setBinding({ ...binding, ids: event.target.checked ? [...binding.ids, asset.id] : binding.ids.filter(id => id !== asset.id) })} />{asset.folder && `${asset.folder} / `}{asset.npcGender?`${asset.npcGender==="female"?"女NPC":"男NPC"} · `:""}{asset.name}</label>)}<button className="facing-primary" disabled={busy} onClick={() => void run(async () => { await setFacingScenePortraits(character.id, binding.location, binding.ids); onChange(); setBinding(undefined); })}>保存场所立绘</button></div></section></div>}
+    {binding && <div className="facing-overlay">
+      <section className="facing-sheet facing-scene-binding" role="dialog" aria-modal="true" aria-label="场所可用立绘">
+        <header>
+          <h2>{binding.batch ? "批量设置可用立绘" : `${binding.locations[0]} · 可用立绘`}</h2>
+          <button type="button" className="facing-small" disabled={busy}
+            onClick={() => { setBinding(undefined); setError(""); }}>取消</button>
+        </header>
+        {binding.batch && <>
+          <p className="facing-scene-binding-targets">{binding.locations.join("、")}</p>
+          <p className="facing-auto-help">应用后，所选场景的可用立绘都会替换为这次勾选的立绘。打开时默认勾选这些场景原本共同可用的立绘。</p>
+        </>}
+        <fieldset className="facing-scene-binding-list" disabled={busy} aria-label="选择立绘">
+          {sprites.map(asset => <label key={asset.id} className="fmap-check">
+            <input type="checkbox" checked={binding.ids.includes(asset.id)} onChange={event =>
+              setBinding({ ...binding, ids: event.target.checked ? [...binding.ids, asset.id] : binding.ids.filter(id => id !== asset.id) })}/>
+            <span>{asset.folder && `${asset.folder} / `}{asset.npcGender && `${asset.npcGender === "female" ? "女NPC" : "男NPC"} · `}{asset.name}</span>
+          </label>)}
+        </fieldset>
+        {!sprites.length && <p className="facing-empty">请先在素材库添加立绘。</p>}
+        {error && <p className="facing-error" role="alert">{error}</p>}
+        <button type="button" className="facing-primary" disabled={busy || (binding.batch && !binding.ids.length)}
+          onClick={() => void saveBinding()}>
+          {busy ? "保存中…" : binding.batch ? `应用到 ${binding.locations.length} 个场景` : "保存场所立绘"}
+        </button>
+      </section>
+    </div>}
     {deleting && <ConfirmDialog title="删除素材？" message={`删除选中的${deleting.length}项素材？`} confirmLabel="确认删除" onCancel={() => setDeleting(undefined)} onConfirm={() => void run(async () => { await onDelete(deleting); setDeleting(undefined); setSelected(new Set()); setDraft(undefined); onChange(); })} />}
   </>;
 }

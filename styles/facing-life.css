@@ -34,3 +34,11 @@
 .facing-ambience { position:absolute;top:calc(var(--page-header-safe-top,48px) + 92px);left:10px;z-index:45;display:flex;flex-direction:column;max-width:190px;padding:5px 9px;border-radius:12px;background:#fffdf0df;color:#514560;font-size:11px;box-shadow:0 3px 14px #0001; }
 .facing-ambience button { min-height:32px; }
 .facing-ambience small { font-size:10px; }
+
+.facing-scene-bulk { margin-block: 3px; font-size: calc(12px * var(--app-text-scale,1)); }
+.facing-scene-bulk .facing-small,.facing-scene-card .facing-library-select { min-height: 44px; }
+.facing-sheet.facing-scene-binding { display: flex; flex-direction: column; overflow: hidden; }
+.facing-scene-binding > :not(.facing-scene-binding-list) { flex: 0 0 auto; }
+.facing-scene-binding-targets { max-height: 4em; overflow: auto; overflow-wrap: anywhere; font-size: 13px; }
+.facing-scene-binding-list { min-height: 0; margin: 0; padding: 0; border: 0; overflow: auto; }
+.facing-scene-binding-list .fmap-check { display: flex; align-items: center; gap: 8px; min-height: 44px; padding-inline: 4px; overflow-wrap: anywhere; }

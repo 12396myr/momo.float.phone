@@ -73,6 +73,11 @@ export function facingAssetMood(asset: FacingAsset) {
   return asset.use === "reaction" ? asset.name : "默认";
 }
 
+export function facingPortraitAllowedInScene(asset: FacingAsset, location: string, portraitIds?: readonly string[]) {
+  if (portraitIds !== undefined) return portraitIds.includes(asset.id);
+  return !asset.location || facingAssetLocation(asset) === location || facingAssetLocation(asset) === FACING_DEFAULT_SCENE;
+}
+
 export function groupFacingScenes(assets: FacingAsset[], legacyPortraitId?: string): FacingSceneGroup[] {
   const library = assets.filter(asset => asset.category === "portrait" && asset.composition !== "full" && !asset.generated);
   const places = new Map<string, FacingAsset[]>();
@@ -85,19 +90,30 @@ export function groupFacingScenes(assets: FacingAsset[], legacyPortraitId?: stri
   return Array.from(places, ([name, groupAssets]) => {
     const backdrop = groupAssets.find(asset => asset.category === "scene");
     const legacy = !backdrop ? groupAssets.find(asset => asset.composition === "full" && asset.use === "idle") : undefined;
-    const eligible = backdrop?.portraitIds !== undefined ? library.filter(asset => backdrop.portraitIds!.includes(asset.id))
-      : library.filter(asset => !asset.location || facingAssetLocation(asset) === name || facingAssetLocation(asset) === FACING_DEFAULT_SCENE);
+    const eligible = library.filter(asset => facingPortraitAllowedInScene(asset, name, backdrop?.portraitIds));
     const portrait = legacy ?? eligible.find(asset => asset.id === legacyPortraitId) ?? eligible.find(asset => asset.use === "idle") ?? eligible[0];
     const reactions = legacy ? groupAssets.filter(asset => asset.composition === "full" && asset.use === "reaction") : eligible.filter(asset => asset.use === "reaction");
     return { name, assets: groupAssets, portrait, backdrop, reactions };
   });
 }
 
-export async function setFacingScenePortraits(characterId: string, location: string, ids: string[]) {
+export async function setFacingScenePortraits(
+  characterId: string, locations: string | readonly string[], ids: readonly string[],
+) {
+  const targets = new Set(typeof locations === "string" ? [locations] : locations);
+  if (!targets.size) return;
   await kvUpdatePersisted(FACING_ASSETS_KEY, raw => {
     const assets = readJson<FacingAsset[]>(raw, []);
-    const valid = [...new Set(ids)].filter(id => assets.some(asset => asset.id === id && asset.characterId === characterId && asset.category === "portrait" && asset.composition !== "full" && !asset.generated));
-    return JSON.stringify(assets.map(asset => asset.characterId === characterId && asset.category === "scene" && facingAssetLocation(asset) === location ? { ...asset, portraitIds: valid } : asset));
+    const owned = assets.filter(asset => asset.characterId === characterId && !asset.generated);
+    const scenes = owned.filter(asset => asset.category === "scene" && targets.has(facingAssetLocation(asset)));
+    if (new Set(scenes.map(facingAssetLocation)).size !== targets.size) {
+      throw new Error("部分场景已移除或改名，请重新选择。");
+    }
+    const assignable = new Set(owned.filter(asset => asset.category === "portrait" && asset.composition !== "full").map(asset => asset.id));
+    const portraitIds = [...new Set(ids)];
+    if (portraitIds.some(id => !assignable.has(id))) throw new Error("部分立绘已移除，请重新选择。");
+    const selectedScenes = new Set(scenes);
+    return JSON.stringify(assets.map(asset => selectedScenes.has(asset) ? { ...asset, portraitIds } : asset));
   });
 }
 

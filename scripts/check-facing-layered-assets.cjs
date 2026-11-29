@@ -73,6 +73,13 @@ async function main() {
   assert.deepEqual(groups.find(g=>g.name==='客厅').reactions.map(item=>item.id),[smile.id]); assert.equal(groups.find(g=>g.name==='旧场所').portrait.id,legacy.id);
   await f.setFacingScenePortraits('a','卧室',[idle.id,smile.id]); assets=f.loadFacingAssets('a'); groups=f.groupFacingScenes(assets);
   assert.deepEqual(groups.find(g=>g.name==='卧室').reactions.map(item=>item.id),[smile.id]);
+  const garden = await asset('background-C','scene','花园',{portraitIds:[anger.id]});
+  const livingEvening = await asset('background-A-evening','scene','傍晚客厅',{location:'客厅',portraitIds:[idle.id]});
+  const otherOwnerScene = await asset('other-background','scene','卧室',{characterId:'b',portraitIds:['b-idle']});
+  await f.setFacingScenePortraits('a','卧室',[idle.id,anger.id]);
+  await assert.rejects(f.setFacingScenePortraits('a',['书房','卧室'],[smile.id]),/部分场景/);
+  assert.deepEqual(f.loadFacingAssets('a').find(item=>item.id===bedroom.id).portraitIds,[idle.id,anger.id]);
+  assets=f.loadFacingAssets('a'); groups=f.groupFacingScenes(assets);
   const host=document.getElementById('root'); let root=createRoot(host);
   const Stage=load('components/facing/facing-stage.tsx').FacingStage;
   await act(async()=>{root.render(React.createElement(Stage,{portrait:idle,scene:living,name:'角色a'})); await tick();});
@@ -87,9 +94,48 @@ async function main() {
   await act(async()=>{root.render(React.createElement(Library,libraryProps)); await tick();});
   assert.ok(host.textContent.includes('场景素材')); assert.ok(host.textContent.includes('立绘素材')); assert.ok(host.textContent.includes('日常')); assert.ok(host.textContent.includes('居家'));
   const button=label=>[...host.querySelectorAll('button')].find(node=>node.textContent.trim()===label);
+  const rp=element=>element[Object.keys(element).find(key=>key.startsWith('__reactProps$'))];
+  const click = async label => await act(async()=>{button(label).click();await tick();});
+  const chooseAsset = async name => await act(async()=>{
+    rp(host.querySelector(`[aria-label="选择素材${name}"]`)).onChange();
+  });
+  const batchButton = button('批量设置可用立绘');
+  assert.ok(batchButton.disabled);
+  await chooseAsset('微笑');
+  assert.ok(batchButton.disabled,'selecting only a portrait does not select a scene');
+  await chooseAsset('客厅');
+  await chooseAsset('傍晚客厅');
+  await chooseAsset('卧室');
+  assert.match(host.querySelector('.facing-scene-bulk [role=status]').textContent,/已选 2 个场景/);
+  await click('批量设置可用立绘');
+  let sheet=host.querySelector('[role=dialog][aria-label="场所可用立绘"]');
+  assert.match(sheet.textContent,/客厅、卧室/);
+  assert.equal([...sheet.querySelectorAll('input')].filter(input=>input.checked).length,1,'only shared portraits are initially checked');
+  await click('取消');
+  assert.deepEqual(f.loadFacingAssets('a').find(item=>item.id===bedroom.id).portraitIds,[idle.id,anger.id]);
+  await click('批量设置可用立绘');
+  sheet=host.querySelector('[role=dialog][aria-label="场所可用立绘"]');
+  const portraitCheckbox = text=>[...sheet.querySelectorAll('label')].find(label=>label.textContent.includes(text)).querySelector('input');
+  await act(async()=>rp(portraitCheckbox('默认')).onChange({target:{checked:false}}));
+  assert.ok(button('应用到 2 个场景').disabled,'an empty batch cannot clear existing choices accidentally');
+  await act(async()=>{
+    rp(portraitCheckbox('默认')).onChange({target:{checked:true}});
+  });
+  await act(async()=>rp(portraitCheckbox('微笑')).onChange({target:{checked:true}}));
+  await click('应用到 2 个场景');
+  assert.equal(host.querySelector('[role=dialog][aria-label="场所可用立绘"]'),null);
+  const saved = f.loadFacingAssets('a');
+  for (const id of [living.id,livingEvening.id,bedroom.id]) {
+    assert.deepEqual(saved.find(item=>item.id===id).portraitIds,[idle.id,smile.id]);
+  }
+  assert.deepEqual(saved.find(item=>item.id===garden.id).portraitIds,[anger.id]);
+  assert.deepEqual(f.loadFacingAssets('b').find(item=>item.id===otherOwnerScene.id).portraitIds,['b-idle']);
+  assert.ok(host.querySelector('[aria-label="选择素材微笑"]').checked,'independent portrait selection remains selected');
+  assets=saved; groups=f.groupFacingScenes(saved);
+  assert.deepEqual(groups.find(group=>group.name==='卧室').reactions.map(asset=>asset.id),[smile.id]);
+  await act(async()=>{root.render(React.createElement(Library,{...libraryProps,assets,groups}));await tick();});
   await act(async()=>{button('上传立绘／GIF／动图').dispatchEvent(new window.Event('click',{bubbles:true})); await tick();});
   assert.ok(host.querySelector('input[accept*="image/gif"]')); assert.ok(host.querySelector('[aria-label="立绘分类"]'));
-  const rp=element=>element[Object.keys(element).find(key=>key.startsWith('__reactProps$'))];
   await act(async()=>{rp(host.querySelector('[aria-label="素材名称"]')).onChange({target:{value:'脸红'}});await tick();});
   await act(async()=>{rp(host.querySelector('[aria-label="立绘分类"]')).onChange({target:{value:'节日/冬天'}});await tick();});
   const gif=new File(['GIF89a-test'],'pose.gif',{type:'image/gif'});
@@ -163,6 +209,6 @@ async function main() {
   assert.ok(!JSON.stringify(textCalls).includes('当前现实时间'));chatSettings.saveChatAppSettings(savedChat);
   await act(async()=>root.unmount());
   await f.deleteFacingAssets('a',[smile.id]); assert.ok(!f.loadFacingAssets('a').find(item=>item.id===living.id).portraitIds.includes(smile.id)); assert.ok(f.loadFacingAssets('a').some(item=>item.id===living.id));
-  console.log('PASS: exclusive world residents, map text/image roster, layered sprites and fixed backgrounds, nested folders, GIF upload, scene bindings, legacy preservation, one-request descriptions, periodic fresh two-reference illustrations and NSFW skip.');
+  console.log('PASS: exclusive world residents, map text/image roster, layered sprites and fixed backgrounds, nested folders, GIF upload, single and batch scene bindings, legacy preservation, one-request descriptions, periodic fresh two-reference illustrations and NSFW skip.');
 }
 main().then(()=>process.exit(0)).catch(error=>{console.error(error);process.exit(1);});
