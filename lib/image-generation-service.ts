@@ -11,6 +11,7 @@ import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { sha256TextHex } from "./sha256-stream";
 import { faceCropPixels, type FaceCrop } from "./face-crop";
 import { descriptionNeedsUserReference } from "./image-reference-selection";
+import { cleanImageBase64, extractGeneratedImage, readImageStreamResult } from "./image-generation-response";
 import {
   NOVELAI_COMMON_MODELS,
   NOVELAI_DEFAULT_RESOLUTION,
@@ -31,10 +32,6 @@ export type ImageGenerationResult = {
   usedReferenceImage: boolean;
   revisedPrompt?: string;
 };
-
-type ExtractedImage =
-  | { kind: "b64"; b64: string; mimeType?: string; revisedPrompt?: string }
-  | { kind: "url"; url: string; revisedPrompt?: string };
 
 type ImageGenerationApiResponse = {
   b64: string;
@@ -275,57 +272,6 @@ function buildModelsUrl(baseUrl: string): string {
   return `${normalizeBaseUrl(trimmed)}/models`;
 }
 
-function cleanBase64(value: string): { b64: string; mimeType?: string } {
-  const match = /^data:([^;]+);base64,([\s\S]+)$/.exec(value.trim());
-  if (match) return { mimeType: match[1], b64: match[2] };
-  return { b64: value.trim() };
-}
-
-function extractFromObject(data: unknown): ExtractedImage | null {
-  if (!data || typeof data !== "object") return null;
-  const record = data as Record<string, unknown>;
-  const revisedPrompt = typeof record.revised_prompt === "string" ? record.revised_prompt : undefined;
-
-  for (const key of ["b64_json", "base64", "b64", "image", "result"]) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim()) {
-      if (/^https?:\/\//i.test(value.trim())) return { kind: "url", url: value.trim(), revisedPrompt };
-      const cleaned = cleanBase64(value);
-      return { kind: "b64", ...cleaned, revisedPrompt };
-    }
-  }
-
-  for (const key of ["url", "image_url"]) {
-    const value = record[key];
-    if (typeof value === "string" && /^https?:\/\//i.test(value.trim())) {
-      return { kind: "url", url: value.trim(), revisedPrompt };
-    }
-    if (value && typeof value === "object") {
-      const nested = (value as Record<string, unknown>).url;
-      if (typeof nested === "string" && /^https?:\/\//i.test(nested.trim())) {
-        return { kind: "url", url: nested.trim(), revisedPrompt };
-      }
-    }
-  }
-
-  for (const key of ["data", "images", "output", "content"]) {
-    const value = record[key];
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (typeof item === "string" && item.trim()) {
-          if (/^https?:\/\//i.test(item.trim())) return { kind: "url", url: item.trim(), revisedPrompt };
-          const cleaned = cleanBase64(item);
-          return { kind: "b64", ...cleaned, revisedPrompt };
-        }
-        const nested = extractFromObject(item);
-        if (nested) return { ...nested, revisedPrompt: nested.revisedPrompt || revisedPrompt };
-      }
-    }
-  }
-
-  return null;
-}
-
 function extractModels(data: unknown): string[] {
   const results: string[] = [];
   const push = (value: unknown) => {
@@ -355,63 +301,81 @@ function extractModels(data: unknown): string[] {
 }
 
 async function fetchImageUrlAsBase64(url: string, signal?: AbortSignal): Promise<{ b64: string; mimeType: string }> {
+  async function readImage(response: Response) {
+    if (!response.ok) throw new Error(`图片下载 HTTP ${response.status}`);
+    const blob = await response.blob();
+    if (!blob.size) throw new Error("图片内容为空");
+    if (!blob.type.startsWith("image/") && blob.type !== "application/octet-stream") {
+      throw new Error("图片地址没有返回图片内容");
+    }
+    const image = blob.type.startsWith("image/") ? blob : blob.slice(0, blob.size, "image/png");
+    const cleaned = cleanImageBase64(await blobToDataUrl(image));
+    return { b64: cleaned.b64, mimeType: cleaned.mimeType || image.type };
+  }
+
   throwIfAborted(signal);
-  let res: Response;
+  const direct = new AbortController();
+  const abortDirect = () => direct.abort();
+  const directTimer = setTimeout(abortDirect, 12_000);
+  signal?.addEventListener("abort", abortDirect, { once: true });
   try {
-    res = await fetch(url, { signal });
-    if (!res.ok) throw new Error(`图片下载 HTTP ${res.status}`);
+    return await readImage(await fetch(url, { signal: direct.signal }));
   } catch {
     throwIfAborted(signal);
-    // Download only: this endpoint never calls a generation API or receives its key.
-    res = await fetch("/api/image-generation/download", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }), signal,
-    });
+  } finally {
+    clearTimeout(directTimer);
+    signal?.removeEventListener("abort", abortDirect);
   }
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`图片 URL 下载失败 ${res.status}: ${text.slice(0, 160)}`);
+
+  // A CDN can return headers and still fail when the browser reads the body.
+  // This route only downloads the existing URL and never receives API credentials.
+  const response = await fetch("/api/image-generation/download", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }), signal,
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    throw new Error(typeof detail?.error === "string" ? detail.error : `图片下载 HTTP ${response.status}`);
   }
-  const blob = await res.blob();
-  const dataUrl = await blobToDataUrl(blob);
-  const cleaned = cleanBase64(dataUrl);
-  return { b64: cleaned.b64, mimeType: cleaned.mimeType || blob.type || "image/png" };
+  return readImage(response);
 }
 
-async function parseImageGenerationResponse(res: Response, signal?: AbortSignal, resultKey?: string): Promise<ImageGenerationApiResponse> {
-  throwIfAborted(signal);
+async function parseImageGenerationResponse(res: Response, controller: AbortController, resultKey: string, signal?: AbortSignal): Promise<ImageGenerationApiResponse> {
+  throwIfAborted(controller.signal);
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`生图 API 错误 ${res.status}: ${text.slice(0, 600)}`);
-  }
 
-  if (contentType.startsWith("image/")) {
+  if (res.ok && contentType.startsWith("image/")) {
     const blob = await res.blob();
-    throwIfAborted(signal);
-    const dataUrl = await blobToDataUrl(blob);
-    const cleaned = cleanBase64(dataUrl);
-    return { b64: cleaned.b64, mimeType: cleaned.mimeType || contentType };
+    throwIfAborted(controller.signal);
+    if (!blob.size) throw new Error("接口返回的图片内容为空");
+    return cleanImageBase64(await blobToDataUrl(blob));
   }
 
-  const json = await res.json();
-  throwIfAborted(signal);
-  const extracted = extractFromObject(json);
-  if (!extracted) {
-    throw new Error(`生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(json || {})).slice(0, 200)}`);
+  if (!res.ok && !contentType.includes("json")) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`生图 API 错误 ${res.status}: ${text.slice(0, 160)}`);
   }
-
-  if (extracted.kind === "url") {
-    if (resultKey) return recoverImageResult(resultKey, extracted, signal);
-    const downloaded = await fetchImageUrlAsBase64(extracted.url, signal);
-    return { ...downloaded, revisedPrompt: extracted.revisedPrompt };
+  const data = contentType.includes("text/plain")
+    ? await readImageStreamResult(res, controller)
+    : await res.json().catch(error => {
+      if (error instanceof TypeError) throw error;
+      throw new Error(`生图接口未返回可读取的图片结果（HTTP ${res.status}）`);
+    });
+  throwIfAborted(controller.signal);
+  const extracted = extractGeneratedImage(data);
+  if (extracted?.kind === "url" && (data?.generationCompleted === true || (res.ok && !data?.error))) {
+    // Keep the URL before touching the CDN, and give downloading its own timeout.
+    return recoverImageResult(resultKey, extracted, signal);
   }
-
-  return {
-    b64: extracted.b64,
-    mimeType: extracted.mimeType || "image/png",
-    revisedPrompt: extracted.revisedPrompt,
-  };
+  if (!res.ok || data?.error || data?.httpStatus >= 400) {
+    const detail = typeof data?.error === "string" ? data.error : data?.error?.message;
+    const message = typeof detail === "string" ? detail : `生图 API 错误 ${data?.httpStatus ?? res.status}`;
+    throw new Error(message);
+  }
+  if (extracted?.kind !== "b64") {
+    throw new Error(`生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(data || {})).slice(0, 200)}`);
+  }
+  return { b64: extracted.b64, mimeType: extracted.mimeType || "image/png", revisedPrompt: extracted.revisedPrompt };
 }
 
 export function filterLikelyImageModels(models: string[]): string[] {
@@ -510,10 +474,11 @@ async function generateImageDirect(params: {
   const totalTimer = setTimeout(() => controller.abort(), 360_000);
   try {
     const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
-    return await parseImageGenerationResponse(res, controller.signal, resultKey);
+    return await parseImageGenerationResponse(res, controller, resultKey, signal);
   } catch (error) {
-    if (controller.signal.aborted && !signal?.aborted) {
-      throw new Error(proxyBaseUrl ? "生图代理超时（360 秒未返回）" : "生图请求超时（360 秒未返回）");
+    throwIfAborted(signal);
+    if (controller.signal.aborted && !pendingResult(resultKey)) {
+      throw new Error("生图结果传输超时。上游可能已经生成图片，请先查看 API 后台，避免重复计费。");
     }
     if (error instanceof TypeError) {
       throw new Error(proxyBaseUrl
@@ -566,7 +531,7 @@ async function generateImageViaServer(params: {
     // 避免托管平台对缓冲响应的 10~26s 超时把慢生图(30~120s)掐成 504。
     const res = await fetch("/api/image-generation", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1" },
+      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1", "x-image-result-url": "1" },
       signal: controller.signal,
       body: JSON.stringify({
         apiKey: settings.apiKey,
@@ -580,57 +545,16 @@ async function generateImageViaServer(params: {
     });
     throwIfAborted(signal);
 
-    type ServerImagePayload = { httpStatus?: number; b64?: string; mimeType?: string; revisedPrompt?: string; error?: string; imageUrl?: string; generationCompleted?: boolean };
-    const contentType = (res.headers.get("content-type") || "").toLowerCase();
-    let data: ServerImagePayload;
-    if (contentType.includes("text/plain")) {
-      let text = "";
-      if (res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          for (;;) {
-            idleTimer = setTimeout(() => controller.abort(), 25_000);
-            const { done, value } = await reader.read();
-            clearTimeout(idleTimer);
-            if (done) break;
-            text += decoder.decode(value, { stream: true });
-          }
-          text += decoder.decode();
-        } catch (err) {
-          clearTimeout(idleTimer);
-          if (controller.signal.aborted && !signal?.aborted) {
-            throw new Error("生图请求失败（服务器连接中断,超过 25 秒没有响应）");
-          }
-          throw err;
-        }
-      } else {
-        text = await res.text();
-      }
-      const marker = "@@RESULT@@";
-      const idx = text.lastIndexOf(marker);
-      if (idx < 0) throw new Error(`生图请求失败 ${res.status}（流式响应中断,未收到结果）`);
-      try {
-        data = JSON.parse(text.slice(idx + marker.length)) as ServerImagePayload;
-      } catch {
-        throw new Error("生图请求失败（流式结果解析出错）");
-      }
-      throwIfAborted(signal);
-      if (data.generationCompleted && data.imageUrl) return await recoverImageResult(resultKey, { url: data.imageUrl, revisedPrompt: data.revisedPrompt }, controller.signal);
-      if (data.error || !data.b64) {
-        throw new Error(data.error || `生图请求失败 ${data.httpStatus ?? res.status}`);
-      }
-    } else {
-      // 非流式回退(旧服务端等)
-      data = await res.json().catch(() => ({})) as ServerImagePayload;
-      throwIfAborted(signal);
-      if (data.generationCompleted && data.imageUrl) return await recoverImageResult(resultKey, { url: data.imageUrl, revisedPrompt: data.revisedPrompt }, controller.signal);
-      if (!res.ok || data.error || !data.b64) {
-        throw new Error(data.error || `生图请求失败 ${res.status}`);
-      }
+    return await parseImageGenerationResponse(res, controller, resultKey, signal);
+  } catch (error) {
+    throwIfAborted(signal);
+    if (controller.signal.aborted && !pendingResult(resultKey)) {
+      throw new Error("生图结果传输超时。上游可能已经生成图片，请先查看 API 后台，避免重复计费。");
     }
-    return { b64: data.b64, mimeType: data.mimeType, revisedPrompt: data.revisedPrompt };
+    if (error instanceof TypeError) {
+      throw new Error("生图结果连接中断。上游可能已经生成图片，请先查看 API 后台，避免重复计费。", { cause: error });
+    }
+    throw error;
   } finally {
     clearTimeout(totalTimer);
     if (signal) signal.removeEventListener("abort", onOuterAbort);
@@ -714,10 +638,10 @@ async function generateNovelAiDirect(params: {
     return { b64: btoa(binary), mimeType: res.headers.get("content-type") || "image/png" };
   } catch (error) {
     if (controller.signal.aborted && !signal?.aborted) {
-      throw new Error("NovelAI 直连请求超时（180 秒未返回）");
+      throw new Error("NovelAI 结果传输超时。上游可能已经生成图片，请先查看 API 后台，避免重复计费。");
     }
     if (error instanceof TypeError) {
-      throw new Error("NovelAI 浏览器直连失败：可能受到浏览器跨域 (CORS) 限制，请在生图设置中将请求方式切换为「服务端转发」。");
+      throw new Error("NovelAI 浏览器直连未收到结果。上游可能已经生成图片，请先查看 API 后台。后续可使用「服务端转发」避开浏览器跨域限制。");
     }
     throw error;
   } finally {
@@ -766,55 +690,21 @@ async function generateNovelAiViaServer(params: {
     });
     throwIfAborted(signal);
 
-    type ServerImagePayload = { httpStatus?: number; b64?: string; mimeType?: string; revisedPrompt?: string; error?: string };
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
-    let data: ServerImagePayload;
-
-    if (contentType.includes("text/plain")) {
-      let text = "";
-      if (res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          for (;;) {
-            idleTimer = setTimeout(() => controller.abort(), 25_000);
-            const { done, value } = await reader.read();
-            clearTimeout(idleTimer);
-            if (done) break;
-            text += decoder.decode(value, { stream: true });
-          }
-          text += decoder.decode();
-        } catch (err) {
-          clearTimeout(idleTimer);
-          if (controller.signal.aborted && !signal?.aborted) {
-            throw new Error("NovelAI 请求失败（服务器连接中断，超过 25 秒没有响应）");
-          }
-          throw err;
-        }
-      } else {
-        text = await res.text();
-      }
-      const marker = "@@RESULT@@";
-      const idx = text.lastIndexOf(marker);
-      if (idx < 0) throw new Error(`NovelAI 请求失败 ${res.status}（流式响应中断，未收到结果）`);
-      try {
-        data = JSON.parse(text.slice(idx + marker.length)) as ServerImagePayload;
-      } catch {
-        throw new Error("NovelAI 请求失败（流式结果解析出错）");
-      }
-      throwIfAborted(signal);
-      if (data.error || !data.b64) {
-        throw new Error(data.error || `NovelAI 请求失败 ${data.httpStatus ?? res.status}`);
-      }
-    } else {
-      data = await res.json().catch(() => ({})) as ServerImagePayload;
-      throwIfAborted(signal);
-      if (!res.ok || data.error || !data.b64) {
-        throw new Error(data.error || `NovelAI 请求失败 ${res.status}`);
-      }
+    const streamed = contentType.includes("text/plain");
+    const data = streamed ? await readImageStreamResult(res, controller) : await res.json().catch(() => ({}));
+    throwIfAborted(controller.signal);
+    const extracted = extractGeneratedImage(data);
+    if (!res.ok || data?.error || data?.httpStatus >= 400 || extracted?.kind !== "b64") {
+      throw new Error(typeof data?.error === "string" ? data.error : `NovelAI 请求失败 ${data?.httpStatus ?? res.status}`);
     }
-    return { b64: data.b64, mimeType: data.mimeType, revisedPrompt: data.revisedPrompt };
+    return extracted;
+  } catch (error) {
+    throwIfAborted(signal);
+    if (controller.signal.aborted || error instanceof TypeError) {
+      throw new Error("NovelAI 图片结果传输中断。上游可能已经生成图片，请先查看 API 后台，避免重复计费。", { cause: error });
+    }
+    throw error;
   } finally {
     clearTimeout(totalTimer);
     if (signal) signal.removeEventListener("abort", onOuterAbort);
