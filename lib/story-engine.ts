@@ -66,6 +66,7 @@ export type StoryGenerationOptions = {
     independent?: boolean;
     inheritRecentMemory?: boolean;
     startedAt?: string;
+    openingRecentMemory?: import("./opening-recent-memory").OpeningRecentMemory;
   };
   /** 仅本次重试生效的隐藏额外要求，不写入剧情消息。 */
   retryInstruction?: string;
@@ -367,7 +368,9 @@ async function buildStoryPromptMessages(
   const isEnsemble = participantCharacters.length > 1;
   const historyMessages = history.map((message) => toHistoryMessage(message, contextExcludedTags));
   const memConfig = loadMemoryConfig();
-  const independent = Boolean(storyMemory?.independent);
+  const independent = storyMemory?.independent ?? sourceSession?.independentStory ?? false;
+  const openingSnapshot = independent ? storyMemory?.openingRecentMemory ?? sourceSession?.openingRecentMemory : undefined;
+  const openingText = openingSnapshot ? (await import("./opening-recent-memory")).openingRecentMemoryText(openingSnapshot, characterId) : "";
   const timeAware = globalSettings?.timeAware !== false;
   const afterTimestamp = storyMemory?.inheritRecentMemory === false ? storyMemory.startedAt : undefined;
   const prepareContext = async (id: string, userName: string) => {
@@ -377,10 +380,14 @@ async function buildStoryPromptMessages(
   };
   const context = independent
     ? {
-      recentBlocks: [],
+      recentBlocks: openingText ? [{ tag: "opening_recent_memory", content: openingText }] : [],
       truncatedHistory: historyMessages,
-      wbActivationContext: historyMessages.slice(-10).map((message) => message.content).join("\n"),
-      unifiedRecentItems: [],
+      wbActivationContext: [openingText, ...historyMessages.slice(-10).map((message) => message.content)].filter(Boolean).join("\n"),
+      // Chronological assembly consumes this complete list, including current-session history.
+      unifiedRecentItems: openingText ? [
+        { kind: "event" as const, timestamp: openingSnapshot!.capturedAt, sourceApp: "story" as const, sourceTag: "opening_recent_memory", text: openingText },
+        ...historyMessages.map((message, historyIndex) => ({ kind: "history" as const, timestamp: message.createdAt, historyIndex })),
+      ] : [],
     }
     : await prepareContext(characterId, userIdentity?.name ?? "用户");
   const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = context;
@@ -416,6 +423,7 @@ async function buildStoryPromptMessages(
     characterRelations: independent || isEnsemble ? null : undefined,
     dwellingContext: independent || isEnsemble ? null : undefined,
   });
+  if (independent && openingSnapshot) messages.push({ role: "system", content: "本次是独立剧情。开场参考记忆仅来自创建时保存的最近记忆，不代表本次剧情会写入角色记忆；之后的独立剧情只在本会话内延续，不补入新的外部经历。" });
   const shownImage = history.at(-1);
   if (shownImage?.role === "user" && shownImage.imageRef) {
     const url = await loadShownImageDataUrl(shownImage.imageRef);
@@ -435,7 +443,7 @@ async function buildStoryPromptMessages(
     const participantContexts = await Promise.all(participantCharacters.map(async (item) => {
       const identity = resolveUserIdentity(item.id, "story");
       if (independent) {
-        return { item, identity, recent: "", core: "", longTerm: "", schedule: "", relations: "" };
+        return { item, identity, recent: openingSnapshot ? (await import("./opening-recent-memory")).openingRecentMemoryText(openingSnapshot, item.id) : "", core: "", longTerm: "", schedule: "", relations: "" };
       }
       const localContext = item.id === characterId
         ? context
@@ -481,7 +489,7 @@ async function buildStoryPromptMessages(
     });
   }
   if (independent) {
-    messages.push({ role: "system", content: "# 独立剧情隔离规则\n本分线只使用角色基础设定、已绑定世界书和本分线内已经发生的内容。不得读取或推断角色短期记忆、核心记忆、长期记忆、日程、关系网、住宅状态、线上私聊/群聊、悬浮小手机内容或其他剧情分线。世界书属于世界设定，仍然有效。" });
+    messages.push({ role: "system", content: `# 独立剧情隔离规则\n本分线只使用角色基础设定、已绑定世界书${openingSnapshot ? "、用户允许的开场最近记忆快照" : ""}和本分线内已经发生的内容。${openingSnapshot ? "开场快照是唯一允许的外部经历参考，不补入创建之后的新记忆。" : "不得读取或推断角色短期记忆。"}不得额外读取核心记忆、长期记忆、日程、关系网、住宅状态、线上私聊/群聊、悬浮小手机内容或其他剧情分线。世界书属于世界设定，仍然有效。` });
   }
   if (settingsPrompt) messages.push({ role: "system", content: settingsPrompt });
   if (!independent && settings?.floatingPhoneInContext && floatingChatContext?.trim()) {

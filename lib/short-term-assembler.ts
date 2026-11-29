@@ -855,7 +855,7 @@ function* assembleNativeTimeline(
         const facingSettings = loadFacingSettings();
         const identity = options?.appId ? resolveUserIdentity(characterId, options.appId)?.id ?? null : undefined;
         const seen = new Set<string>();
-        const meetings = loadFacingMeetings(characterId, identity, true)
+        const meetings = loadFacingMeetings(characterId, identity, true, true)
             .filter(meeting => meeting.type !== "independent" && meeting.id !== options?.excludeFacingMeetingId)
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         for (const meeting of meetings) {
@@ -869,7 +869,7 @@ function* assembleNativeTimeline(
                 if (!body) continue;
                 const author = turn.role === "user" ? userName : turn.speakerName ?? charName;
                 const label = formatPromptEventLabel("面对面", turn.at, timeAware, timestampOptions);
-                entries.push({ id: turn.id, sessionId: meeting.id, sourceApp: "facing", authorType: turn.role === "user" ? "user" : "character",
+                entries.push({ id: turn.id, sessionId: turn.memorySessionId ?? meeting.id, sourceApp: "facing", authorType: turn.role === "user" ? "user" : "character",
                     timestamp: turn.at, content: `${label} ${author}（${turn.sceneName}）：${body}` });
             }
         }

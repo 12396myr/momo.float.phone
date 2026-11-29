@@ -12,7 +12,7 @@ import {resolveFacingLocation,bindFacingLocation,facingMeetingLocationCandidates
 import {FacingAmbience,type FacingAmbienceControl} from "./facing-ambience";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
-import { createFacingMeeting, deleteFacingAssets, loadFacingUsableAssets, changeFacingScene, manageFacingMeetings, mergeFacingMeetings, FACING_SHARED_CHARACTER_ID, FACING_DEFAULT_APPEARANCE, FACING_DEFAULT_SCENE, FACING_REPLY_LENGTHS, FACING_VISUAL_INTERVAL, facingAssetLocation, facingParticipantIds, facingId, facingMeetingPosition, facingScenePosition, groupFacingScenes, loadFacingAssets, loadFacingMeeting, loadFacingMeetings, loadFacingSettings, resolveFacingScene, saveFacingMeetingStart, saveFacingSettings,
+import { createFacingMeeting, deleteFacingAssets, loadFacingUsableAssets, changeFacingScene, FACING_SHARED_CHARACTER_ID, FACING_DEFAULT_APPEARANCE, FACING_DEFAULT_SCENE, FACING_REPLY_LENGTHS, FACING_VISUAL_INTERVAL, facingAssetLocation, facingParticipantIds, facingId, facingMeetingPosition, facingScenePosition, groupFacingScenes, loadFacingAssets, loadFacingMeeting, loadFacingMeetings, loadFacingSettings, resolveFacingScene, saveFacingMeetingStart, saveFacingSettings,
   facingCgDisplayRounds, facingGroupSettingsKey, loadFacingAssets as loadCgAssets, type FacingAsset, type FacingCharacterSettings, type FacingMeeting, type FacingSettingsTarget } from "@/lib/facing-storage";
 import { continueFacingInStory } from "@/lib/story-storage";
 import { loadUserIdentities, resolveUserIdentity } from "@/lib/settings-storage";
@@ -21,6 +21,8 @@ import { unlockAudioPlayback } from "@/lib/tts-service";
 import "@/styles/facing-life.css";
 import { FacingCgEditor } from "./facing-cg-editor";
 import { FacingTargetPicker } from "./facing-target-picker";
+import { FacingRecords } from "./facing-records";
+import { captureOpeningRecentMemory } from "@/lib/opening-recent-memory";
 import { FacingVoiceBinding } from "./facing-voice-binding";
 import { FacingProducts } from "./facing-life-panels";
 import { FacingAssets } from "./facing-assets";
@@ -50,16 +52,14 @@ function FacingSheet({ title, children, close, center = true }: { title: string;
   </div>;
 }
 
-const RECORD_TABS = { main: "主线", branch: "分线", independent: "独立" } as const;
-
-function MeetingTranscript({ record, character, onBack, onContinue, onFork }: {
-  record: FacingMeeting; character: Character; onBack: () => void; onContinue: () => void; onFork: () => void;
+function MeetingTranscript({ record, character, onBack, onContinue }: {
+  record: FacingMeeting; character: Character; onBack: () => void; onContinue: () => void;
 }) {
   return <>
     <Header title="记录详情" onBack={onBack} />
     <main className="facing-scroll">
       <h2 className="facing-record-title">{record.title || facingMeetingPosition(record).sceneName}</h2>
-      <div className="facing-record-meta">{character.name} · {RECORD_TABS[record.type]} · {new Date(record.updatedAt).toLocaleString("zh-CN")}</div>
+      <div className="facing-record-meta">{character.name} · {record.type === "independent" ? "独立见面" : "普通见面"} · {new Date(record.updatedAt).toLocaleString("zh-CN")}</div>
       <ol className="facing-turns">
         {record.turns.map(turn => <li key={turn.id} data-role={turn.role}>
           <small>{turn.role === "assistant" ? turn.speakerName ?? character.name : "你"} · {turn.sceneName}{turn.kind === "voice" ? " · 语音转写" : ""}</small>
@@ -72,7 +72,6 @@ function MeetingTranscript({ record, character, onBack, onContinue, onFork }: {
     </main>
     <footer className="facing-record-footer">
       <button type="button" className="facing-primary" onClick={onContinue}>继续见面</button>
-      {record.type !== "independent" && <button type="button" className="facing-soft" onClick={onFork}>从这里开分线</button>}
     </footer>
   </>;
 }
@@ -99,8 +98,7 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
   const [assetOrigin, setAssetOrigin] = useState<"settings" | "home" | "room">("settings");
   const [assetEditId,setAssetEditId]=useState<string>();
   const [assetOwnerId,setAssetOwnerId]=useState<string>();
-  const [recordRevision,setRecordRevision]=useState(0), [recordSelection,setRecordSelection]=useState<string[]>([]),[recordName,setRecordName]=useState("");
-  const [confirmRecordDelete,setConfirmRecordDelete]=useState(false),[removeMergedSources,setRemoveMergedSources]=useState(false),[recordBusy,setRecordBusy]=useState(false);
+  const [recordRevision,setRecordRevision]=useState(0);
   const [meeting, setMeeting] = useState<FacingMeeting>();
   useEffect(()=>{
     if(page!=="room"||!meeting)return;
@@ -119,7 +117,9 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
   const [openingScene, setOpeningScene] = useState(FACING_DEFAULT_SCENE);
   const [starting, setStarting] = useState(false);
   const [record, setRecord] = useState<FacingMeeting>();
-  const [recordType, setRecordType] = useState<FacingMeeting["type"]>("main");
+  const [draftTitle,setDraftTitle]=useState("");
+  const [openingMemory,setOpeningMemory]=useState(false);
+  const startingRef=useRef(false);
   const [error, setError] = useState("");
   const [retryCg,setRetryCg]=useState(false);
   const [savingReference, setSavingReference] = useState(false);
@@ -151,7 +151,6 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
   const initialGroup = groups.find(group => group.name === (initialAsset ? facingAssetLocation(initialAsset) : undefined)) ?? groups[0];
   const homeScene = resolveFacingScene(latest ? facingMeetingPosition(latest) : facingScenePosition(initialGroup), groups, assets);
   const room = meeting ? resolveFacingScene(facingMeetingPosition(meeting), groups, assets) : homeScene;
-  const records = page === "records" ? meetings.filter(item => item.type === recordType) : [];
 
   async function selectCharacters(ids: string[], groupId?: string) {
     setError("");
@@ -189,7 +188,6 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
       void saveFacingParticipants([item.characterId, ...facingParticipantIds(item).filter(id => id !== item.characterId)], item.groupId)
         .then(setPreferences).catch(() => setError("见面角色选择保存失败。"));
     }
-    setRecordType(item.type);
     setPage("room");
   }
 
@@ -202,24 +200,27 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
     setOpeningScene(preferredGroup?facingSceneChoiceId(preferredGroup):FACING_DEFAULT_SCENE);
     const draft = createFacingMeeting(character.id, identityId, type, parent);
     setDraftMeeting(parent ? draft : { ...draft, participantIds, groupId: preferences.groupId });
+    setDraftTitle("");setOpeningMemory(false);
     setSheet("new");
   }
 
   async function startMeeting() {
-    if (!draftMeeting || starting) return;
-    setStarting(true);
+    if (!draftMeeting || startingRef.current) return;
+    startingRef.current=true;setStarting(true);
     setError("");
     try {
       const selected=groups.find(group=>facingSceneChoiceId(group)===openingScene);
       if(groups.length&&!selected)throw new Error("请选择一个可用地点。");
       const position = facingScenePosition(selected);
-      const started = selected?.mapLocation ? await enterFacingMapPlace({atlasId:selected.mapLocation.atlasId,trip:{placeId:selected.mapLocation.placeId,characterIds:facingParticipantIds(draftMeeting),secret:false},visitId:draftMeeting.id,leadId:draftMeeting.characterId,identityId:draftMeeting.identityId,seed:draftMeeting}) : await saveFacingMeetingStart(draftMeeting, position);
+      const openingRecentMemory=draftMeeting.type==="independent"&&openingMemory?await captureOpeningRecentMemory(facingParticipantIds(draftMeeting),"facing"):undefined;
+      const draft={...draftMeeting,title:draftTitle.trim(),openingRecentMemory};
+      const started = selected?.mapLocation ? await enterFacingMapPlace({atlasId:selected.mapLocation.atlasId,trip:{placeId:selected.mapLocation.placeId,characterIds:facingParticipantIds(draft),secret:false},visitId:draft.id,leadId:draft.characterId,identityId:draft.identityId,seed:draft}) : await saveFacingMeetingStart(draft, position);
       setPreferences(await saveFacingParticipants(facingParticipantIds(started), started.groupId));
       setSheet(null);
       openRoom(started);
     } catch (cause) {
       setError(cause instanceof Error?cause.message:"新对话保存失败，请重试。");
-    } finally { setStarting(false); }
+    } finally { startingRef.current=false;setStarting(false); }
   }
 
   function openSettings(origin: "home" | "room") {
@@ -288,7 +289,7 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
           <button type="button" className={latest ? "facing-soft" : "facing-primary"} onClick={() => prepareMeeting("main")}><Plus size={17} />开启新对话</button>
           <div className="facing-pair">
             <button type="button" className="facing-link" onClick={openCharacters}><UserRound size={17} />选择见面角色{participantIds.length > 1 ? ` · ${participantIds.length}人` : ""}</button>
-            <button type="button" className="facing-link" onClick={() => { setRecordType(latest?.type ?? "main"); setPage("records"); }}><History size={16} />见面记录</button>
+            <button type="button" className="facing-link" onClick={() => { setPage("records"); }}><History size={16} />见面记录</button>
           </div>
         </footer>
       </> : <div className="facing-home-empty"><UserRound size={48} strokeWidth={1.2} />
@@ -431,33 +432,13 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
       }} />}
     {page === "shared-assets" && <FacingAssets character={{id:FACING_SHARED_CHARACTER_ID,name:"通用场景",avatar:"",createdAt:"",updatedAt:""} as Character} assets={loadFacingAssets(FACING_SHARED_CHARACTER_ID)} groups={groupFacingScenes(loadFacingAssets(FACING_SHARED_CHARACTER_ID))} initialAssetId={assetEditId} onBack={()=>setPage(assetOrigin)} onChange={()=>{if(character)setAssets(loadFacingUsableAssets(character.id));setRecordRevision(v=>v+1);}} onDelete={async ids=>{await deleteFacingAssets(FACING_SHARED_CHARACTER_ID,ids);if(character)setAssets(loadFacingUsableAssets(character.id));}}/>}
     {page === "products" && <FacingProducts onChange={()=>{if(character)setAssets(loadFacingUsableAssets(character.id));}} assets={participantIds.flatMap(loadFacingAssets)} onBack={()=>setPage("settings")}/>}
-    {page === "records" && character && <>
-      <Header title="见面记录" onBack={() => setPage("home")} />
-      <main className="facing-scroll facing-form">
-        <div className="facing-segments" role="group" aria-label="记录分类">
-          {Object.entries(RECORD_TABS).map(([key, label]) => <button type="button" key={key} aria-pressed={recordType === key}
-            onClick={() => {setRecordType(key as FacingMeeting["type"]);setRecordSelection([]);setConfirmRecordDelete(false);}}>{label}</button>)}
-        </div>
-        <div className="facing-row"><span>{character.name}</span><button type="button" className="facing-small" onClick={() => prepareMeeting("independent")}><Plus size={16} />新开独立见面</button></div>
-        <section className="facing-form" aria-label="管理见面记录"><button type="button" className="facing-small" disabled={recordBusy||!records.length} onClick={()=>setRecordSelection(recordSelection.length===records.length?[]:records.map(item=>item.id))}>{recordSelection.length===records.length&&records.length?"取消全选":"全选当前分类"}</button><p>已选择 {recordSelection.length} 条；合并保留原始消息与时间，重复消息只保留一次。</p><input aria-label="见面记录名称" value={recordName} onChange={e=>setRecordName(e.target.value)} placeholder="记录名称"/><label><input type="checkbox" checked={removeMergedSources} onChange={e=>setRemoveMergedSources(e.target.checked)}/>合并成功后移除来源记录</label>
-          <div className="facing-choices"><button disabled={recordBusy||recordSelection.length!==1||!recordName.trim()} onClick={()=>void (async()=>{setRecordBusy(true);try{await manageFacingMeetings(recordSelection,"rename",recordName);setRecordRevision(v=>v+1);}catch(e){setError(String(e));}finally{setRecordBusy(false);}})()}>改名</button>
-          <button disabled={recordBusy||recordSelection.length<2} onClick={()=>void(async()=>{setRecordBusy(true);try{const saved=await mergeFacingMeetings(recordSelection[0],recordSelection,removeMergedSources);setRecordSelection([saved.id]);setMeeting(current=>current?.id===saved.id?saved:current);setRecordRevision(v=>v+1);}catch(e){setError(String(e));}finally{setRecordBusy(false);}})()}>合并到首条所选记录</button>
-          <button disabled={recordBusy||!recordSelection.length} onClick={()=>setConfirmRecordDelete(true)}>删除所选</button></div>
-          {confirmRecordDelete&&<div role="alert"><p>移除这 {recordSelection.length} 条见面记录及相关角色记忆？对应出行记录和包含这些消息的长期、核心摘要也会移除。</p><button disabled={recordBusy} onClick={()=>void(async()=>{setRecordBusy(true);try{await manageFacingMeetings(recordSelection,"delete");setMeeting(current=>current&&recordSelection.includes(current.id)?undefined:current);setRecordSelection([]);setConfirmRecordDelete(false);setRecordRevision(v=>v+1);}catch(e){setError(String(e));}finally{setRecordBusy(false);}})()}>确认移除</button><button disabled={recordBusy} onClick={()=>setConfirmRecordDelete(false)}>取消</button></div>}
-        </section>
-        <div className="facing-list">
-          {records.map(item => <div className="facing-record-manage" key={item.id}><input type="checkbox" aria-label={`选择记录${item.title||item.id}`} checked={recordSelection.includes(item.id)} onChange={e=>setRecordSelection(old=>e.target.checked?[...old,item.id]:old.filter(id=>id!==item.id))}/>
-            <button type="button" onClick={() => { setRecord(item); setPage("record"); }}>
-              <span className="facing-record-row"><strong>{item.title || facingMeetingPosition(item).sceneName}</strong>
-                <small>{facingMeetingPosition(item).sceneName} · {new Date(item.updatedAt).toLocaleDateString("zh-CN")}</small></span><ChevronRight size={17} />
-            </button></div>)}
-          {!records.length &&
-            <p className="facing-empty">暂无{RECORD_TABS[recordType]}见面记录</p>}
-        </div>
-      </main>
-    </>}
+    {page === "records" && character && <FacingRecords records={meetings} scope={{identityId,participantIds}}
+      characters={characters.filter(item=>participantIds.includes(item.id))} name={preferences.groups?.find(group=>group.id===preferences.groupId)?.name??castNames}
+      userName={loadUserIdentities().find(item=>item.id===identityId)?.name??resolveUserIdentity(character.id,"facing")?.name??"你"}
+      onBack={()=>setPage("home")} onOpen={item=>{setRecord(item);setPage("record");}} onNew={()=>prepareMeeting("main")}
+      onChanged={(saved,removed=[])=>{setPreferences(loadFacingSettings());setRecordRevision(value=>value+1);setMeeting(current=>current?(removed.includes(current.id)?undefined:saved?.id===current.id?saved:loadFacingMeeting(current.id)??undefined):current);}}/>}
     {page === "record" && character && record && <MeetingTranscript record={record} character={character}
-      onBack={() => setPage("records")} onContinue={() => openRoom(record)} onFork={() => prepareMeeting("branch", record)} />}
+      onBack={() => setPage("records")} onContinue={() => openRoom(record)} />}
     {sheet === "characters" && <FacingTargetPicker characters={characters} groups={preferences.groups??[]} participantIds={participantIds} groupId={preferences.groupId}
       onClose={()=>setSheet(null)} onSelect={selectCharacters} onSave={async ids=>{
         const saved=await saveFacingGroup("",ids);setPreferences(saved);setAssets(loadFacingUsableAssets(saved.characterId!));setSheet(null);
@@ -466,7 +447,10 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
         setMeeting(current=>current?.groupId===id?{...current,groupId:undefined}:current);
         setRecord(current=>current?.groupId===id?{...current,groupId:undefined}:current);
       }} />}
-    {sheet === "new" && <FacingSheet title="选择开场场景" close={() => { if (!starting) setSheet(null); }}>
+    {sheet === "new" && <FacingSheet title="新建对话" close={() => { if (!starting) setSheet(null); }}>
+      <label className="facing-catalog-field">对话名称<input aria-label="新对话名称" value={draftTitle} disabled={starting} onChange={event=>setDraftTitle(event.target.value)} placeholder="可不填，见面后自动命名" maxLength={100}/></label>
+      <div className="facing-segments" role="group" aria-label="见面模式"><button type="button" disabled={starting} aria-pressed={draftMeeting?.type!=="independent"} onClick={()=>setDraftMeeting(current=>current?{...current,type:"main"}:current)}>普通见面</button><button type="button" disabled={starting} aria-pressed={draftMeeting?.type==="independent"} onClick={()=>setDraftMeeting(current=>current?{...current,type:"independent"}:current)}>独立见面</button></div>
+      {draftMeeting?.type==="independent"&&<><label className="facing-catalog-option"><span>开场接入角色最近记忆</span><input type="checkbox" checked={openingMemory} disabled={starting} onChange={event=>setOpeningMemory(event.target.checked)}/></label><p className="facing-hint">只读取创建时的最近记忆，本次独立见面不写回角色记忆。</p></>}
       <label className="facing-opening-scene">开场场景<select value={openingScene} disabled={starting} onChange={event => setOpeningScene(event.target.value)}>
         {groups.length ? groups.map(group => <option key={facingSceneChoiceId(group)} value={facingSceneChoiceId(group)}>{group.label??group.name}</option>) : <option>{FACING_DEFAULT_SCENE}</option>}
       </select></label>
@@ -482,7 +466,8 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
             {item.name}{checked ? " ✓" : ""}</button>;
         })}</div>
       </fieldset>
-      <button type="button" className="facing-primary" disabled={starting} onClick={() => void startMeeting()}>开始对话</button>
+      {error&&<p className="facing-error" role="alert">{error}</p>}
+      <button type="button" className="facing-primary" disabled={starting} onClick={() => void startMeeting()}>{starting?"正在创建…":"开始对话"}</button>
     </FacingSheet>}
     {retryCg&&meeting&&<FacingSheet title="重试CG" close={()=>setRetryCg(false)}><FacingCgEditor initial={{description:meeting.turns.at(-1)?.visualDescription,depictedCharacterIds:meeting.turns.at(-1)?.depictedCharacterIds,userVisible:meeting.turns.at(-1)?.userVisible,referenceMode:meeting.turns.at(-1)?.visualReferenceMode??current.autoVisual?.referenceMode}} participantIds={facingParticipantIds(meeting)} onCancel={()=>setRetryCg(false)} onGenerate={async draft=>{await autoVisual.retry(meeting.id,draft);setRetryCg(false);}}/></FacingSheet>}
     {error && <p className="facing-global-error" role="alert">{error}</p>}

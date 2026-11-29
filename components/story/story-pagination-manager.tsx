@@ -20,6 +20,7 @@ export type StoryBranchCreateInput = {
   name: string;
   inheritRecentMemory: boolean;
   independentStory: boolean;
+  readOpeningRecentMemory?: boolean;
 };
 
 type StoryPaginationManagerProps = {
@@ -36,7 +37,7 @@ type StoryPaginationManagerProps = {
   onGroupRename: (groupId: string, name: string) => void;
   onGroupDelete: (groupId: string) => void;
   onSessionSelect: (sessionId: string) => void;
-  onBranchCreate: (input: StoryBranchCreateInput) => void;
+  onBranchCreate: (input: StoryBranchCreateInput) => void | Promise<void>;
   onBranchDelete: (sessionIds: string[]) => void;
   onSessionUpdate: (sessionId: string, updates: Partial<StorySession>) => void;
   onExportSession: (sessionId: string) => void;
@@ -74,6 +75,9 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
   const [branchName, setBranchName] = useState("");
   const [inheritRecentMemory, setInheritRecentMemory] = useState(false);
   const [independentStory, setIndependentStory] = useState(false);
+  const [readOpeningRecentMemory, setReadOpeningRecentMemory] = useState(false);
+  const [creatingBranch, setCreatingBranch] = useState(false);
+  const [branchError, setBranchError] = useState("");
   const [batchMenuOpen, setBatchMenuOpen] = useState(false);
   const [batchAction, setBatchAction] = useState<"delete" | "export" | "merge" | null>(null);
   const [batchSelection, setBatchSelection] = useState<string[]>([]);
@@ -81,7 +85,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
   const [branchesExpanded, setBranchesExpanded] = useState(true);
   const [independentExpanded, setIndependentExpanded] = useState(true);
   const [mergeConfirmOpen, setMergeConfirmOpen] = useState(false);
-  const [deleteMergedBranches, setDeleteMergedBranches] = useState(false);
+  const [deleteMergedBranches, setDeleteMergedBranches] = useState(true);
   const [tagDraft, setTagDraft] = useState("");
   const storyAvatarInputRef = useRef<HTMLInputElement>(null);
 
@@ -126,7 +130,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     } else if (batchAction === "export") {
       props.onExportSessions(batchSelection);
     } else {
-      setDeleteMergedBranches(false);
+      setDeleteMergedBranches(true);
       setMergeConfirmOpen(true);
       return;
     }
@@ -157,18 +161,23 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     setGroupModalOpen(false);
   };
 
-  const createBranch = () => {
+  const createBranch = async () => {
     const name = branchName.trim();
-    if (!name) return;
-    props.onBranchCreate({
+    if (!name || creatingBranch) return;
+    setCreatingBranch(true);setBranchError("");
+    try { await props.onBranchCreate({
       name,
       inheritRecentMemory: independentStory ? false : inheritRecentMemory,
       independentStory,
+      readOpeningRecentMemory: independentStory && readOpeningRecentMemory,
     });
     setBranchName("");
     setInheritRecentMemory(false);
     setIndependentStory(false);
+    setReadOpeningRecentMemory(false);
     setBranchModalOpen(false);
+    } catch (cause) { setBranchError(cause instanceof Error ? cause.message : "新剧情保存失败，请重试。"); }
+    finally { setCreatingBranch(false); }
   };
 
   const addTag = () => {
@@ -348,7 +357,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
                 <h2>目录</h2>
                 <div>
                   <button type="button" onClick={props.onExportAll}><ArrowDownTrayIcon width={14} />导出全部</button>
-                  <button type="button" onClick={() => setBranchModalOpen(true)}><PlusIcon width={14} />增加分线</button>
+                  <button type="button" onClick={() => {setBranchName("");setIndependentStory(false);setInheritRecentMemory(false);setReadOpeningRecentMemory(false);setBranchError("");setBranchModalOpen(true);}}><PlusIcon width={14} />增加分线</button>
                   <button type="button" onClick={() => setBatchMenuOpen((value) => !value)}>批量操作</button>
                 </div>
               </div>
@@ -435,23 +444,24 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
 
       {branchModalOpen ? (
         <div className="story-dialog-backdrop" role="presentation" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) setBranchModalOpen(false);
+          if (event.target === event.currentTarget && !creatingBranch) setBranchModalOpen(false);
         }}>
           <section className="story-dialog" role="dialog" aria-modal="true" aria-label="增加分线">
-            <header><strong>增加分线</strong><button type="button" onClick={() => setBranchModalOpen(false)}><XMarkIcon width={16} /></button></header>
-            <label className="story-settings-field"><span>分线命名</span><input autoFocus value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后" /></label>
+            <header><strong>增加分线</strong><button type="button" disabled={creatingBranch} onClick={() => setBranchModalOpen(false)}><XMarkIcon width={16} /></button></header>
+            <label className="story-settings-field"><span>分线命名</span><input autoFocus disabled={creatingBranch} value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后" /></label>
             <label className="story-settings-toggle-row">
-              <span><strong>接入最近记忆</strong><small>继承创建分线前的短期记忆；选择后不可逆</small></span>
-              <input type="checkbox" checked={inheritRecentMemory} disabled={independentStory} onChange={(event) => setInheritRecentMemory(event.target.checked)} />
+              <span><strong>{independentStory ? "开场接入角色最近记忆" : "接入最近记忆"}</strong><small>{independentStory ? "只读取创建时的最近记忆，独立剧情不自动写回角色记忆" : "继承创建分线前的短期记忆；选择后不可逆"}</small></span>
+              <input type="checkbox" checked={independentStory ? readOpeningRecentMemory : inheritRecentMemory} disabled={creatingBranch} onChange={(event) => independentStory ? setReadOpeningRecentMemory(event.target.checked) : setInheritRecentMemory(event.target.checked)} />
             </label>
             <label className="story-settings-toggle-row">
-              <span><strong>独立剧情</strong><small>默认关闭；开启后不参考角色记忆，结束时可手动加入记忆</small></span>
-              <input type="checkbox" checked={independentStory} onChange={(event) => {
+              <span><strong>独立剧情</strong><small>不自动写回角色记忆；可选开场参考最近记忆，结束时仍可手动加入记忆</small></span>
+              <input type="checkbox" checked={independentStory} disabled={creatingBranch} onChange={(event) => {
                 setIndependentStory(event.target.checked);
                 if (event.target.checked) setInheritRecentMemory(false);
               }} />
             </label>
-            <footer><button type="button" onClick={() => setBranchModalOpen(false)}>取消</button><button type="button" className="story-settings-primary" disabled={!branchName.trim()} onClick={createBranch}>创建分线</button></footer>
+            {branchError&&<p role="alert" className="story-settings-note">{branchError}</p>}
+            <footer><button type="button" disabled={creatingBranch} onClick={() => setBranchModalOpen(false)}>取消</button><button type="button" className="story-settings-primary" disabled={creatingBranch||!branchName.trim()} onClick={()=>void createBranch()}>{creatingBranch?"正在保存…":"创建分线"}</button></footer>
           </section>
         </div>
       ) : null}

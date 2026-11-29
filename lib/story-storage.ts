@@ -4,6 +4,7 @@ import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { hydrateKvDb, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { StoryAppearance, StoryAppearanceMode, StoryChromeAppearance, StoryReadingPanelMode } from "./story-appearance";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
+import type { OpeningRecentMemory } from "./opening-recent-memory";
 
 export type StoryUiPrefs = {
   appearanceMode?: StoryAppearanceMode;
@@ -488,8 +489,9 @@ export type StorySession = {
   /** 新分线是否允许读取创建前的最近记忆；开启后由 UI 锁定，避免反复改变语义。 */
   inheritRecentMemory?: boolean;
   inheritRecentMemoryLocked?: boolean;
-  /** 独立剧情不读取角色短期、核心和长期记忆。 */
+  /** 独立剧情不动态读取或自动写回角色记忆，可选择只读开场快照。 */
   independentStory?: boolean;
+  openingRecentMemory?: OpeningRecentMemory;
   /** 小说目录页展示的自定义标签，保存在该故事的主线会话上。 */
   catalogTags?: string[];
   /** 从相册设置的剧情封面/头像（data URL）；通常保存在主线会话。 */
@@ -854,6 +856,11 @@ export type CreateStorySessionOptions = {
   branchOrder?: number;
   inheritRecentMemory?: boolean;
   independentStory?: boolean;
+  openingRecentMemory?: OpeningRecentMemory;
+  autoStartPrompt?: string;
+  autoStartRequestedAt?: string;
+  /** Used by the awaited creation helper to roll back failed writes cleanly. */
+  deferPersistence?: boolean;
   baseSession?: StorySession;
 };
 
@@ -903,6 +910,9 @@ export function createOrGetStorySession(characterId: string, options: CreateStor
     inheritRecentMemory: branchId === "main" ? true : Boolean(options.inheritRecentMemory),
     inheritRecentMemoryLocked: branchId !== "main" && Boolean(options.inheritRecentMemory),
     independentStory: branchId === "main" ? false : Boolean(options.independentStory),
+    openingRecentMemory: branchId !== "main" && options.independentStory ? options.openingRecentMemory : undefined,
+    autoStartPrompt: options.autoStartPrompt,
+    autoStartRequestedAt: options.autoStartRequestedAt,
     createdAt: now,
     updatedAt: now,
     foldTags: base?.foldTags ?? "think,thinking,story_status,story_theater",
@@ -911,9 +921,32 @@ export function createOrGetStorySession(characterId: string, options: CreateStor
     settings: base?.settings ? { ...base.settings } : undefined,
     uiPrefs: base?.uiPrefs ? { ...base.uiPrefs } : {},
   };
-  _sessionsCache.unshift(session);
-  storyDb.sessions.put(session).catch(() => undefined);
+  if (!options.deferPersistence) {
+    _sessionsCache.unshift(session);
+    storyDb.sessions.put(session).catch(() => undefined);
+  }
   return session;
+}
+
+const pendingStoryCreations = new Map<string, Promise<StorySession>>();
+export async function createStorySessionWithOpeningMemory(characterId: string,
+  options: CreateStorySessionOptions & { readOpeningRecentMemory?: boolean }): Promise<StorySession> {
+  const ownerType = options.ownerType ?? "single", ownerId = options.ownerId?.trim() || characterId, branchId = options.branchId?.trim() || "main";
+  const existing = loadStorySessionsForOwner(ownerType, ownerId).find(session => (session.branchId ?? "main") === branchId);
+  if (existing) return existing;
+  const key = JSON.stringify([ownerType, ownerId, branchId]);
+  const pending = pendingStoryCreations.get(key);
+  if (pending) return pending;
+  const creation = (async () => {
+    const openingRecentMemory = branchId !== "main" && options.independentStory && options.readOpeningRecentMemory
+      ? await (await import("./opening-recent-memory")).captureOpeningRecentMemory([characterId, ...(options.participantIds ?? [])], "story") : undefined;
+    const session = createOrGetStorySession(characterId, { ...options, openingRecentMemory, deferPersistence: true });
+    await storyDb.sessions.put(session);
+    if (!_sessionsCache.some(item => item.id === session.id)) _sessionsCache.unshift(session);
+    return session;
+  })();
+  pendingStoryCreations.set(key, creation);
+  try { return await creation; } finally { pendingStoryCreations.delete(key); }
 }
 
 export function deleteStorySessions(sessionIds: string[], options?: { allowMain?: boolean }): void {

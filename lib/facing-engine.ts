@@ -138,11 +138,13 @@ export async function generateFacingReply(options: {
   const worldBooks = loadWorldBooks().filter(item => slot.worldBookIds?.includes(item.id));
   const regexes = loadRegexes().filter(item => slot.regexIds?.includes(item.id));
   const useMemory = settings.memory !== false && meeting.type !== "independent";
+  const openingText = meeting.type === "independent" && meeting.openingRecentMemory
+    ? (await import("./opening-recent-memory")).openingRecentMemoryText(meeting.openingRecentMemory, character.id) : "";
   const history = toPromptHistory(meeting);
-  const recent = useMemory && meeting.type === "main" ? prepareShortTermContext(character.id, "facing", {
+  const recent = useMemory ? prepareShortTermContext(character.id, "facing", {
     history, userName: identity?.name ?? "用户", excludeFacingMeetingId: meeting.id,
   }) : { truncatedHistory: history, recentBlocks: undefined, unifiedRecentItems: undefined, wbActivationContext: "" };
-  const activationContext = [recent.wbActivationContext, ...history.slice(-10).map(message => message.content)].filter(Boolean).join("\n");
+  const activationContext = [openingText, recent.wbActivationContext, ...history.slice(-10).map(message => message.content)].filter(Boolean).join("\n");
   const config = loadMemoryConfig();
   const [core, long] = useMemory ? await Promise.all([
     retrieveCoreMemoriesForPrompt(character.id, config).catch(() => null),
@@ -156,6 +158,7 @@ export async function generateFacingReply(options: {
     coreMemories: core ? formatCoreMemories(core) : "", longTermMemories: long ? formatLongTermMemories(long) : "",
     ...(meeting.type === "independent" ? { characterRelations: null, dwellingContext: null } : {}),
   });
+  if (openingText && !multi) messages.push({ role: "system", content: `【独立见面的开场参考记忆】\n${openingText}\n仅参考创建时的最近记忆，本次见面不写回角色记忆。` });
   const persona = character.persona?.trim();
   const personality = character.personality?.trim();
   const missingRoleDetails = [persona, personality].filter((detail): detail is string =>
@@ -178,7 +181,8 @@ export async function generateFacingReply(options: {
       retrieveCoreMemoriesForPrompt(item.id, config).catch(() => null), retrieveMemoriesForPrompt(item.id, activationContext, config).catch(() => null),
     ]) : [null, null];
     return { id: item.id, 姓名: item.name, 人设: item.persona, 性格: item.personality,
-      近期记忆: useMemory && item.id !== character.id ? prepareShortTermContext(item.id, "facing", { history: [], excludeFacingMeetingId: meeting.id }).unifiedRecentItems : undefined,
+      近期记忆: meeting.type === "independent" ? (meeting.openingRecentMemory ? (await import("./opening-recent-memory")).openingRecentMemoryText(meeting.openingRecentMemory, item.id) : "")
+        : useMemory && item.id !== character.id ? prepareShortTermContext(item.id, "facing", { history: [], excludeFacingMeetingId: meeting.id }).unifiedRecentItems : undefined,
       核心记忆: ownCore ? formatCoreMemories(ownCore) : undefined, 长期记忆: ownLong ? formatLongTermMemories(ownLong) : undefined,
       当前地点反应: summarizeReactions(ownScenes.find(group => group.name === scene || group.name === scene.split(" · ").at(-1))) };
   }));
@@ -189,6 +193,7 @@ export async function generateFacingReply(options: {
   const mode: LLMMessage = {
     role: "system",
     content: [FACING_MODE_PROMPT,
+      meeting.type === "independent" && "本次是独立见面。若有开场参考记忆，仅使用创建时保存的快照；此后的互动在本对话内延续，不自动写回角色记忆。",
       "历史中每条消息的在场角色名单是当时的知情边界；未在场角色不默认听过或亲历此前的对话，除非后来明确转述。",
       meeting.castEvents?.length && `【中途加入记录】${JSON.stringify(meeting.castEvents)}。新成员从对应加入消息开始在场，不追溯改写旧对话，也不把后来加入的人当作最初的同行者。历史加入记录只对应当时的场景；当前在场名单为准，已离开的角色不继续在场或发言。`, facingReplyFormatInstruction(settings.replyFormat, settings.dialogueNotation), mapContextPrompt,
       resolvePromptTimeAware() && `当前现实时间：${formatPromptTimestamp(new Date().toISOString())}。结合消息时间理解间隔，不把历史中的时间当成现在。`,

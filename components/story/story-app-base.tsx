@@ -72,6 +72,7 @@ import {
 } from "@/lib/story-engine";
 import {
   createOrGetStorySession,
+  createStorySessionWithOpeningMemory,
   createStoryGroup,
   deleteStoryGroup,
   deleteStorySessions,
@@ -661,6 +662,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [cssModalOpen, setCssModalOpen] = useState(false);
   const [quickStoryOpen, setQuickStoryOpen] = useState(false);
   const [quickStoryIndependent, setQuickStoryIndependent] = useState(false);
+  const [quickStoryOpeningMemory, setQuickStoryOpeningMemory] = useState(false);
+  const [quickStoryCreating, setQuickStoryCreating] = useState(false);
+  const [quickStoryError, setQuickStoryError] = useState("");
   const [playingVoiceSegmentId, setPlayingVoiceSegmentId] = useState<string | null>(null);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [voiceSequenceProgress, setVoiceSequenceProgress] = useState({ current: 0, total: 0 });
@@ -1408,10 +1412,10 @@ export function StoryApp({ onClose }: StoryAppProps) {
     activateStorySession(session);
   }
 
-  function handleStoryBranchCreate(input: { name: string; inheritRecentMemory: boolean; independentStory: boolean }) {
+  async function handleStoryBranchCreate(input: { name: string; inheritRecentMemory: boolean; independentStory: boolean; readOpeningRecentMemory?: boolean }) {
     if (!activeOwnerId || !activeCharacterId) return;
     const mainSession = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).find((session) => (session.branchId || "main") === "main") || currentSession || undefined;
-    const session = createOrGetStorySession(activeCharacterId, {
+    const session = await createStorySessionWithOpeningMemory(activeCharacterId, {
       ownerType: activeOwnerType,
       ownerId: activeOwnerId,
       participantIds: activeGroup?.characterIds || [activeCharacterId],
@@ -1419,6 +1423,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       branchName: input.name,
       inheritRecentMemory: input.inheritRecentMemory,
       independentStory: input.independentStory,
+      readOpeningRecentMemory: input.readOpeningRecentMemory,
       baseSession: mainSession,
     });
     activateStorySession(session);
@@ -1530,13 +1535,17 @@ export function StoryApp({ onClose }: StoryAppProps) {
     alert(`已合并 ${result.mergedSessionIds.length} 条分线、${result.copiedMessageCount} 条剧情消息${deleteSources ? "，原分线已删除" : ""}${result.skippedSessionIds.length ? `；跳过 ${result.skippedSessionIds.length} 条不可合并的剧情` : ""}。`);
   }
 
-  function handleQuickStoryCreate() {
-    if (!activeOwnerId || !activeCharacterId) return;
+  async function handleQuickStoryCreate() {
+    if (!activeOwnerId || !activeCharacterId || quickStoryCreating) return;
+    setQuickStoryCreating(true);setQuickStoryError("");
+    try {
     const now = new Date();
     const branchName = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
     const baseSession = ownerMainSession || currentSession || undefined;
-    if (currentSession) updateStorySession(currentSession.id, { endedAt: now.toISOString() });
-    const session = createOrGetStorySession(activeCharacterId, {
+    const prompt = quickStoryIndependent
+      ? `这是一个独立的新剧情，不继承原对话，只参考可选的开场记忆。请由${storyDisplayName}自然开启一个全新的见面场景。`
+      : `当前剧情已经结束，请结合最近上下文，由${storyDisplayName}自然开启一段新的见面剧情。`;
+    const session = await createStorySessionWithOpeningMemory(activeCharacterId, {
       ownerType: activeOwnerType,
       ownerId: activeOwnerId,
       participantIds: activeGroup?.characterIds || [activeCharacterId],
@@ -1544,15 +1553,17 @@ export function StoryApp({ onClose }: StoryAppProps) {
       branchName,
       inheritRecentMemory: !quickStoryIndependent,
       independentStory: quickStoryIndependent,
+      readOpeningRecentMemory: quickStoryIndependent && quickStoryOpeningMemory,
+      autoStartPrompt: prompt, autoStartRequestedAt: now.toISOString(),
       baseSession,
     });
-    const prompt = quickStoryIndependent
-      ? `这是一个独立的新剧情，不继承主线上下文。请由${storyDisplayName}自然开启一个全新的见面场景。`
-      : `当前剧情已经结束，请结合最近上下文，由${storyDisplayName}自然开启一段新的见面剧情。`;
-    const next = updateStorySession(session.id, { autoStartPrompt: prompt, autoStartRequestedAt: now.toISOString() }) || session;
+    if (currentSession) updateStorySession(currentSession.id, { endedAt: now.toISOString() });
     setQuickStoryOpen(false);
     setQuickStoryIndependent(false);
-    activateStorySession(next);
+    setQuickStoryOpeningMemory(false);
+    activateStorySession(session);
+    } catch(cause) { setQuickStoryError(cause instanceof Error ? cause.message : "新剧情保存失败，请重试。"); }
+    finally { setQuickStoryCreating(false); }
   }
 
   const showVoiceNotice = useCallback((message: string) => {
@@ -1706,6 +1717,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
           independent: currentSession?.independentStory,
           inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
           startedAt: currentSession?.createdAt,
+          openingRecentMemory: currentSession?.openingRecentMemory,
         },
         onDelta: storyGlobalSettings.streamingEnabled ? (delta) => { if (isCurrentGeneration()) appendStoryStreamDelta(sessionId, delta); } : undefined,
         signal: generationRun.controller.signal,
@@ -1801,6 +1813,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         independent: session.independentStory,
         inheritRecentMemory: session.inheritRecentMemory ?? true,
         startedAt: session.createdAt,
+        openingRecentMemory: session.openingRecentMemory,
       },
       onDelta: storyGlobalSettings.streamingEnabled ? (delta) => { if (isCurrentGeneration()) appendStoryStreamDelta(sessionId, delta); } : undefined,
       signal: generationRun.controller.signal,
@@ -2258,6 +2271,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
           independent: currentSession?.independentStory,
           inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
           startedAt: currentSession?.createdAt,
+          openingRecentMemory: currentSession?.openingRecentMemory,
         },
         retryInstruction,
         onDelta: storyGlobalSettings.streamingEnabled ? (delta) => { if (isCurrentGeneration()) appendStoryStreamDelta(sessionId, delta); } : undefined,
@@ -2446,7 +2460,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
             <div className="story-header-center" />
             <div className="story-header-right" style={{ gap: 8 }}>
               {currentSession.sourceFacingMeetingId&&<button type="button" className="story-top-btn" aria-label="返回面对面对话" onClick={()=>window.dispatchEvent(new CustomEvent("open-app",{detail:{appId:"facing",facingMeetingId:currentSession.sourceFacingMeetingId}}))}>见面</button>}
-              <button className="story-top-btn" data-story-action="new" onClick={() => setQuickStoryOpen(true)} aria-label="快捷进入新剧情">
+              <button className="story-top-btn" data-story-action="new" onClick={() => {setQuickStoryIndependent(false);setQuickStoryOpeningMemory(false);setQuickStoryError("");setQuickStoryOpen(true);}} aria-label="快捷进入新剧情">
                 <PlusIcon width={16} height={16} />
               </button>
               <button className="story-top-btn" data-story-action="beautify" onClick={() => setCssModalOpen(true)} aria-label="页面样式">
@@ -2951,17 +2965,19 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
       {quickStoryOpen ? (
         <div className="story-dialog-backdrop story-quick-story-backdrop" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) setQuickStoryOpen(false);
+          if (event.target === event.currentTarget && !quickStoryCreating) setQuickStoryOpen(false);
         }}>
           <section className="story-dialog story-quick-story-dialog" role="dialog" aria-modal="true" aria-label="快捷进入新剧情">
-            <header><strong>快捷进入新剧情</strong><button type="button" onClick={() => setQuickStoryOpen(false)}><XMarkIcon width={16} /></button></header>
+            <header><strong>快捷进入新剧情</strong><button type="button" disabled={quickStoryCreating} onClick={() => setQuickStoryOpen(false)}><XMarkIcon width={16} /></button></header>
             <p className="story-quick-story-question">是否结束当前剧情，快捷进入新剧情？</p>
             <p className="story-settings-note">新分线会按当前时间自动命名，之后可在剧情目录中修改。</p>
             <label className="story-settings-toggle-row">
               <span><strong>独立剧情分线</strong></span>
-              <input type="checkbox" checked={quickStoryIndependent} onChange={(event) => setQuickStoryIndependent(event.target.checked)} />
+              <input type="checkbox" checked={quickStoryIndependent} disabled={quickStoryCreating} onChange={(event) => setQuickStoryIndependent(event.target.checked)} />
             </label>
-            <footer><button type="button" onClick={() => setQuickStoryOpen(false)}>取消</button><button type="button" className="story-settings-primary" onClick={handleQuickStoryCreate}>结束并新建</button></footer>
+            {quickStoryIndependent&&<label className="story-settings-toggle-row"><span><strong>开场接入角色最近记忆</strong><small>只读取开场时的最近记忆，本次独立剧情不自动写回角色记忆</small></span><input type="checkbox" checked={quickStoryOpeningMemory} disabled={quickStoryCreating} onChange={event=>setQuickStoryOpeningMemory(event.target.checked)}/></label>}
+            {quickStoryError&&<p className="story-settings-note" role="alert">{quickStoryError}</p>}
+            <footer><button type="button" disabled={quickStoryCreating} onClick={() => setQuickStoryOpen(false)}>取消</button><button type="button" className="story-settings-primary" disabled={quickStoryCreating} onClick={()=>void handleQuickStoryCreate()}>{quickStoryCreating?"正在保存…":"结束并新建"}</button></footer>
           </section>
         </div>
       ) : null}

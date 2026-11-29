@@ -3,6 +3,7 @@ import { kvGet, kvKeysWithPrefix, kvUpdatePersisted, kvUpdatePersistedEntries, r
 import { deleteThemeAsset, saveThemeAssetFromBlob } from "./theme-storage";
 import type { VnAssetLayout } from "./vn-asset-storage";
 import { isNativeMemorySourceDeleted } from "./memory-source-deletions";
+import type { OpeningRecentMemory } from "./opening-recent-memory";
 
 export const FACING_SETTINGS_KEY = "ai_phone_facing_settings_v1";
 export const FACING_ASSETS_KEY = "ai_phone_facing_assets_v1";
@@ -211,11 +212,13 @@ export async function toggleFacingCg(meetingId: string, show: boolean): Promise<
 
 export type FacingGroup = { id: string; name: string; participantIds: string[] };
 export type FacingPreset = { id: string; name: string; values: FacingCharacterSettings };
+export type FacingCatalog = { defaultMeetingId?: string; coverRef?: string };
 export type FacingSettingsTarget = { characterId: string; participantIds?: string[] };
 export type FacingSettings = { characterId?: string; participantIds?: string[]; groupId?: string;
   groups?: FacingGroup[]; groupSettings?: Record<string, FacingCharacterSettings>;
   /** Legacy global values, migrated to existing groups without overwriting individual settings. */
   common?: FacingCharacterSettings; presets?: FacingPreset[];
+  catalogs?: Record<string, FacingCatalog>;
   characters: Record<string, FacingCharacterSettings> };
 
 const PARAMETER_FIELDS = ["length", "customReplyLength", "extraPrompt", "replyFormat", "dialogueNotation", "voice", "speechInput", "memory", "appearance", "touch", "touchMode"] as const;
@@ -348,6 +351,7 @@ export function facingCastScenes(ids: string[], names: Record<string, string>): 
 }
 
 export type FacingTurn = {
+  memorySessionId?: string;
   participantIds?:string[];
   id: string;
   role: "user" | "assistant";
@@ -395,6 +399,8 @@ export function facingTurnText(turn: FacingTurn): string {
 }
 
 export type FacingMeeting = {
+  openingRecentMemory?: OpeningRecentMemory;
+  preserveMemory?: boolean;
   groupId?: string;
   castEvents?: { kind: "join"; characterIds: string[]; at: string; turnId: string; sceneName: string }[];
   participantHistoryIds?:string[];
@@ -567,16 +573,65 @@ export async function deleteFacingAssets(characterId: string, assetIds: readonly
   await Promise.allSettled(Array.from(unusedMediaIds, deleteThemeAsset));
 }
 
-export function loadFacingMeetings(characterId: string, identityId?: string | null, includeParticipants = false): FacingMeeting[] {
+export function loadFacingMeetings(characterId: string, identityId?: string | null, includeParticipants = false, includeMemoryArchives = false): FacingMeeting[] {
   return kvKeysWithPrefix(FACING_MEETING_PREFIX)
     .map(key => readJson<FacingMeeting | null>(kvGet(key), null))
-    .filter((record): record is FacingMeeting => !!record && !record.deletedAt && (record.characterId === characterId || (includeParticipants && [...facingParticipantIds(record),...(record.participantHistoryIds??[])].includes(characterId))) && (identityId === undefined || record.identityId === identityId))
+    .filter((record): record is FacingMeeting => !!record && (!record.deletedAt || includeMemoryArchives && record.preserveMemory === true) && (record.characterId === characterId || (includeParticipants && [...facingParticipantIds(record),...(record.participantHistoryIds??[])].includes(characterId))) && (identityId === undefined || record.identityId === identityId))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export function loadFacingMeeting(id: string): FacingMeeting | null {
   const record=readJson<FacingMeeting|null>(kvGet(FACING_MEETING_PREFIX + id), null);
   return record?.deletedAt ? null : record;
+}
+
+export type FacingCatalogScope = { participantIds: string[]; identityId: string | null };
+export function facingCatalogKey(scope: FacingCatalogScope) {
+  return JSON.stringify([scope.identityId, [...new Set(scope.participantIds)].sort()]);
+}
+export function facingCatalog(scope: FacingCatalogScope, settings = loadFacingSettings()): FacingCatalog {
+  return settings.catalogs?.[facingCatalogKey(scope)] ?? {};
+}
+export function facingDefaultMeeting(records: FacingMeeting[], settings = loadFacingSettings()): FacingMeeting | undefined {
+  const ordinary = records.filter(record => !record.deletedAt && record.type !== "independent");
+  if (!ordinary.length) return;
+  const scope = { identityId: ordinary[0].identityId, participantIds: facingParticipantIds(ordinary[0]) };
+  const id = facingCatalog(scope, settings).defaultMeetingId;
+  return ordinary.find(record => record.id === id) ?? ordinary.slice().sort((a,b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0];
+}
+export async function saveFacingCatalog(scope: FacingCatalogScope, patch: Pick<FacingCatalog, "coverRef">) {
+  let saved!: FacingSettings;
+  await kvUpdatePersisted(FACING_SETTINGS_KEY, raw => {
+    const current = readFacingSettings(raw), key = facingCatalogKey(scope);
+    saved = { ...current, catalogs: { ...current.catalogs, [key]: { ...current.catalogs?.[key], ...patch } } };
+    return JSON.stringify(saved);
+  });
+  return saved;
+}
+export async function setFacingDefaultMeeting(id: string) {
+  let meeting!: FacingMeeting;
+  await kvUpdatePersistedEntries({
+    [FACING_MEETING_PREFIX + id]: raw => {
+      const current = readJson<FacingMeeting | null>(raw, null);
+      if (!current || current.deletedAt || current.type === "independent") throw new Error("请选择仍存在的普通对话作为默认对话。");
+      meeting = current; return JSON.stringify(current);
+    },
+    [FACING_SETTINGS_KEY]: raw => {
+      const current = readFacingSettings(raw), key = facingCatalogKey({ identityId: meeting.identityId, participantIds: facingParticipantIds(meeting) });
+      return JSON.stringify({ ...current, catalogs: { ...current.catalogs, [key]: { ...current.catalogs?.[key], defaultMeetingId: id } } });
+    },
+  });
+}
+
+export async function mergeFacingIntoDefault(scope: FacingCatalogScope, ids: string[], removeSources = true) {
+  const roster = facingGroupSettingsKey(scope.participantIds);
+  const records = loadFacingMeetings(scope.participantIds[0], scope.identityId, true)
+    .filter(record => facingGroupSettingsKey(facingParticipantIds(record)) === roster);
+  const target = facingDefaultMeeting(records);
+  if (!target) throw new Error("请先新建或指定一个普通默认对话。");
+  const sources = [...new Set(ids)].filter(id => id !== target.id);
+  if (!sources.length || sources.some(id => !records.some(record => record.id === id && record.type !== "independent"))) throw new Error("只能将当前见面对象的普通对话合并到默认对话。");
+  return mergeFacingMeetings(target.id, sources, removeSources, { scope, expectedDefaultId: facingCatalog(scope).defaultMeetingId });
 }
 
 export function facingVisualMatches(meeting: FacingMeeting, anchor: FacingTurn, activityId: string, revision?: number) {
@@ -730,41 +785,53 @@ export async function changeFacingScene(meetingId: string, scene: FacingScenePos
   });
   return saved;
 }
-export async function manageFacingMeetings(ids: string[], operation: "delete" | "rename", title = "") {
-  if (operation === "delete") return (await import("./facing-memory-deletion")).deleteFacingMeetingsAndMemories(ids);
+export async function manageFacingMeetings(ids: string[], operation: "delete" | "rename", title = "", options?: { keepMemory?: boolean }) {
+  if (operation === "delete" && !options?.keepMemory) return (await import("./facing-memory-deletion")).deleteFacingMeetingsAndMemories(ids);
   if (operation === "rename" && !title.trim()) throw new Error("请填写记录名称。");
   await kvUpdatePersistedEntries(Object.fromEntries([...new Set(ids)].map(id => [FACING_MEETING_PREFIX + id, (raw: string | null) => {
     const current = readJson<FacingMeeting | null>(raw, null);
     if (!current) throw new Error("部分见面记录不存在。");
-    return JSON.stringify({ ...current, title: title.trim(), updatedAt: new Date().toISOString() });
+    return JSON.stringify(operation === "delete" ? { ...current, deletedAt: new Date().toISOString(), preserveMemory: current.type !== "independent", updatedAt: new Date().toISOString() }
+      : { ...current, title: title.trim(), updatedAt: new Date().toISOString() });
   }])));
 }
-export async function mergeFacingMeetings(targetId: string, ids: string[], removeSources = false): Promise<FacingMeeting> {
+export async function mergeFacingMeetings(targetId: string, ids: string[], removeSources = false,
+  defaultGuard?: { scope: FacingCatalogScope; expectedDefaultId?: string }): Promise<FacingMeeting> {
   const keys = [...new Set([targetId, ...ids])];
   if (keys.length < 2) throw new Error("请至少选择两条见面记录。");
   let saved!: FacingMeeting;
   const records = keys.map(id => loadFacingMeeting(id)).filter((item): item is FacingMeeting => !!item && !item.deletedAt);
   if (records.length !== keys.length) throw new Error("部分见面记录已移除。");
+  if (records.some(item => item.type === "independent")) throw new Error("独立见面不能合并到普通对话。");
   const target = records.find(item => item.id === targetId)!;
   const cast = (item: FacingMeeting) => facingParticipantIds(item).sort().join("|");
   if (records.some(item => item.identityId !== target.identityId || cast(item) !== cast(target))) throw new Error("只能合并同一用户身份、相同见面角色的记录。");
   const turns = new Map<string, FacingTurn>();
-  for (const item of records.sort((a,b) => a.updatedAt.localeCompare(b.updatedAt))) for (const turn of item.turns) {
+  for (const item of records.slice().sort((a,b) => a.createdAt.localeCompare(b.createdAt))) for (const original of item.turns) {
+    const turn = { ...original, memorySessionId: original.memorySessionId ?? item.id };
     const previous=turns.get(turn.id);
     if(!previous){turns.set(turn.id,turn);continue;}
     const selected=facingReplyVersion(turn);
     const versions=[...new Map([...(previous.versions??[facingReplyVersion(previous)]),...(turn.versions??[selected])].map(version=>[JSON.stringify(version),version])).values()];
-    turns.set(turn.id,versions.length>1?{...turn,versions,versionIndex:versions.findIndex(version=>JSON.stringify(version)===JSON.stringify(selected))}:turn);
+    const mergedTurn = { ...turn, memorySessionId: previous.memorySessionId ?? turn.memorySessionId };
+    turns.set(turn.id,versions.length>1?{...mergedTurn,versions,versionIndex:versions.findIndex(version=>JSON.stringify(version)===JSON.stringify(selected))}:mergedTurn);
   }
   saved = { ...target, turns: [...turns.values()].sort((a,b) => a.at.localeCompare(b.at)), updatedAt: new Date().toISOString(),
     visual: undefined, mergedFrom: [...new Set([...(target.mergedFrom ?? []), ...keys.filter(id=>id!==targetId)])] };
   saved.completedRounds = new Set(saved.turns.filter(turn=>turn.role === "assistant").map(turn=>turn.replyTo ?? turn.id)).size;
-  saved.scene = records.at(-1)?.scene ?? records.at(-1)?.turns.at(-1) ?? target.scene;
-  await kvUpdatePersistedEntries(Object.fromEntries(keys.map(id => [FACING_MEETING_PREFIX + id, (raw: string | null) => {
+  const latest = records.slice().sort((a,b) => a.updatedAt.localeCompare(b.updatedAt)).at(-1);
+  saved.scene = latest?.scene ?? latest?.turns.at(-1) ?? target.scene;
+  const updates = Object.fromEntries(keys.map(id => [FACING_MEETING_PREFIX + id, (raw: string | null) => {
     const current = readJson<FacingMeeting | null>(raw,null);
     if (!current || JSON.stringify(current) !== JSON.stringify(records.find(item=>item.id===id))) throw new Error("记录已更新，请重新选择后合并。");
     return JSON.stringify(id === targetId ? saved : removeSources ? { ...current, deletedAt: new Date().toISOString() } : current);
-  }])));
+  }]));
+  if (defaultGuard) updates[FACING_SETTINGS_KEY] = raw => {
+    const current = readFacingSettings(raw);
+    if (facingCatalog(defaultGuard.scope, current).defaultMeetingId !== defaultGuard.expectedDefaultId) throw new Error("默认对话已更改，请重新确认合并。");
+    return JSON.stringify(current);
+  };
+  await kvUpdatePersistedEntries(updates);
   return saved;
 }
 

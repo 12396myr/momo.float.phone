@@ -20,13 +20,16 @@ async function deleteFacingContent(request: Request) {
   for (const id of meetingIds) {
     const meeting = meetings.find(item => item.id === id);
     if (!meeting) throw new Error("部分见面记录不存在。");
-    meeting.turns.forEach(turn => eventIds.add(turn.id));
+    if (meeting.type !== "independent") meeting.turns.forEach(turn => eventIds.add(turn.id));
   }
   if (request.message) {
     const meeting = meetings.find(item => item.id === request.message!.meetingId && !item.deletedAt);
     if (!meeting) throw new Error("见面记录已移除。");
     const requested = new Set(request.message.turnIds);
-    meeting.turns.filter(turn => requested.has(turn.id)).forEach(turn => eventIds.add(turn.id));
+    meeting.turns.filter(turn => requested.has(turn.id)
+      // Legacy independent copies may contain ordinary turns; local deletion must not forget their originals.
+      && (meeting.type !== "independent" || !meetings.some(source => source.type !== "independent" && source.turns.some(item => item.id === turn.id))))
+      .forEach(turn => eventIds.add(turn.id));
   }
   if (request.visit) {
     const atlas = atlases.find(item => item.id === request.visit!.atlasId);
@@ -62,10 +65,11 @@ async function deleteFacingContent(request: Request) {
     sources.set(characterId, entries);
   };
   for (const meeting of meetings) {
+    if (meeting.type === "independent") continue;
     for (const turn of meeting.turns) {
       if (!eventIds.has(turn.id)) continue;
       for (const id of turn.participantIds ?? facingParticipantIds(meeting)) {
-        addSource(id, { sourceApp: "facing", sessionId: meeting.id, id: turn.id });
+        addSource(id, { sourceApp: "facing", sessionId: turn.memorySessionId ?? meeting.id, id: turn.id });
       }
     }
   }
@@ -73,6 +77,7 @@ async function deleteFacingContent(request: Request) {
   for (const { visit } of removedVisits) {
     if (meetings.some(meeting => meeting.turns.some(turn => turn.id === `${visit.id}:arrival`))) continue;
     const meeting = meetings.find(item => item.id === visit.meetingId);
+    if (meeting?.type === "independent") continue;
     for (const id of new Set([...visit.characterIds, ...(meeting ? facingParticipantIds(meeting) : [])])) {
       addSource(id, { sourceApp: "facing", sessionId: visit.meetingId, id: `${visit.id}:arrival` });
     }
