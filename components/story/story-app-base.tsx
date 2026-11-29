@@ -118,6 +118,7 @@ import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { MomentsFeed } from "@/components/chat/moments-feed";
 import { PhoneChatApp } from "@/components/chat/phone-chat-app";
 import { useMascotScene } from "@/components/mascot/use-mascot-scene";
+import { StoryFloatingPhoneButton } from "./story-floating-phone-button";
 import { StoryFloatingPhoneWindow } from "./story-floating-phone-window";
 import { useOverlayViewport } from "@/components/use-overlay-viewport";
 import { GiftPickerModal } from "@/components/chat/gift-picker-modal";
@@ -1713,6 +1714,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         round: nextStoryRound(sessionId),
         floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
         participantIds: currentSession?.participantIds || [characterId],
+        storyOwnerType: currentSession?.ownerType,
         storyMemory: {
           independent: currentSession?.independentStory,
           inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
@@ -1809,6 +1811,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       round: nextStoryRound(sessionId),
       floatingChatContext: session.independentStory ? "" : floatingChatContext,
       participantIds: session.participantIds || [characterId],
+      storyOwnerType: session.ownerType,
       storyMemory: {
         independent: session.independentStory,
         inheritRecentMemory: session.inheritRecentMemory ?? true,
@@ -2267,6 +2270,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         round: firstDiscardedMessage?.role === "assistant" ? firstDiscardedMessage.round : nextStoryRound(sessionId),
         floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
         participantIds: currentSession?.participantIds || [characterId],
+        storyOwnerType: currentSession?.ownerType,
         storyMemory: {
           independent: currentSession?.independentStory,
           inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
@@ -2628,7 +2632,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
                               statusRenderHtml={activeStatusRenderHtml}
                               theaterRenderHtml={activeTheaterRenderHtml}
                               illustrationPosition={showIllustration ? storyGlobalSettings.illustration?.placement ?? "tail" : undefined}
-                              illustration={showIllustration ? <StoryIllustrationView participantIds={currentSession.participantIds} sourceId={message.id} identityId={currentSession.facingIdentity !== undefined ? currentSession.facingIdentity?.id ?? null : resolveUserIdentity(currentSession.characterId,"story")?.id ?? null} leadId={currentSession.characterId} illustration={message.illustration}
+                              illustration={showIllustration ? <StoryIllustrationView isGroup={currentSession.ownerType === "group"} participantIds={currentSession.participantIds} sourceId={message.id} identityId={currentSession.facingIdentity !== undefined ? currentSession.facingIdentity?.id ?? null : resolveUserIdentity(currentSession.characterId,"story")?.id ?? null} leadId={currentSession.characterId} illustration={message.illustration}
                                 pending={illustrationPending} onRegenerate={details => storyIllustrations.regenerate(message, details)} selecting={storyMultiSelect} /> : undefined}
                               summaryTag={boundPreset?.story_summary_tag}
                               serifIframeFallback
@@ -2771,7 +2775,12 @@ export function StoryApp({ onClose }: StoryAppProps) {
       {composerCatalogOpen && <StoryPaginationManager {...pagination} sessions={ownerSessions} onCloseCatalog={() => setComposerCatalogOpen(false)} />}
 
       {storySettings.floatingPhoneEnabled ? (
-        <button className="story-floating-phone-ball" type="button" onClick={() => { setFloatingChatVersion((value) => value + 1); setFloatingPhoneTab("chat"); setFloatingPlusOpen(false); setFloatingPhoneOpen(true); }} aria-label="打开悬浮小手机"><MiniPhoneIcon size={18} /></button>
+        <StoryFloatingPhoneButton hostRef={shellInnerRef} onOpen={() => {
+          setFloatingChatVersion(value => value + 1);
+          setFloatingPhoneTab("chat");
+          setFloatingPlusOpen(false);
+          setFloatingPhoneOpen(true);
+        }}><MiniPhoneIcon size={18}/></StoryFloatingPhoneButton>
       ) : null}
       {floatingPhoneOpen ? (
         <div className="story-mini-phone-overlay" style={floatingPhoneViewportStyle} onClick={() => setFloatingPhoneOpen(false)}>

@@ -334,7 +334,6 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
             if (!ids.length) { setMergeError("暂无待合并的普通分线内容。"); return; }
             setBatchSelection(ids); setDeleteMergedBranches(true); setMergeError(""); setMergeConfirmOpen(true);
           }}><span><strong>一键合并全部待合并分线到主线</strong><small>当前角色或多人组 · 独立剧情不参与</small></span><ChevronRightIcon width={16}/></button>
-          <button type="button" onClick={() => { setCatalogOpen(true); beginBatchAction("delete"); }}><span><strong>删除分线</strong><small>选择分线并确认删除，不删除生图成品</small></span><TrashIcon width={16}/></button>
         </div>
         {mergeError && !mergeConfirmOpen && <p role="alert" className="story-settings-note">{mergeError}</p>}
       </section>

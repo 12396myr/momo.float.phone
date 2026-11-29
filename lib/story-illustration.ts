@@ -1,6 +1,7 @@
 import { depictedImageReferences, validateDepictedCharacters } from "./depicted-image-references";
 import { jsonrepair } from "jsonrepair";
 import { throwIfAborted } from "./abort-utils";
+import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { loadCharacters } from "./character-storage";
 import { generateImageFromConfiguredApi, resolveConfiguredImageGenerationSettings } from "./image-generation-service";
 import type { LLMMessage } from "./llm-prompt-assembler";
@@ -44,7 +45,7 @@ export function stripStoryIllustrationBlock(text: string) {
 }
 
 export function readStoryIllustration(raw: string, settings: StoryIllustrationSettings,
-  characterId: string, participantIds?: string[]): StoryIllustration | undefined {
+  characterId: string, participantIds?: string[], ownerType?: "single" | "group"): StoryIllustration | undefined {
   const content = stripXmlTagBlocks(raw, ["think", "thinking", "analysis", "reasoning"]);
   const block = [...content.matchAll(/<story_illustration\b[^>]*>([\s\S]*?)<\/story_illustration\s*>/gi)].at(-1)?.[1];
   if (!block) return { state: "failed" };
@@ -60,36 +61,45 @@ export function readStoryIllustration(raw: string, settings: StoryIllustrationSe
   const focusId = typeof plan.character_id === "string" && ids.has(plan.character_id) ? plan.character_id : characterId;
   let depicted: string[] | undefined;
   try { depicted = validateDepictedCharacters(plan.depicted_character_ids, [...ids]); } catch { /* Missing legacy plans remain editable; never guess the lead in depicted mode. */ }
+  const isGroup = ownerType ? ownerType === "group" : ids.size > 1;
+  const referenceMode = isGroup ? settings.referenceMode ?? "text" : undefined;
+  const references = resolveStoryIllustrationReferences(characterId, focusId);
+  const useCharacterReference = referenceMode === "depicted"
+    || (!isGroup && (depicted === undefined || depicted.includes(focusId)) && references.hasCharacterReference);
   return { state: "failed", details: {
     description: plan.description.trim().slice(0, 3000),
     characterId: focusId,
-    referenceMode: settings.referenceMode === "depicted" ? "depicted" : ids.size > 1 ? "text" : undefined,
+    referenceMode,
     participantIds: [...ids], depictedCharacterIds: depicted, userVisible: plan.user_visible === true,
-    useCharacterReference: settings.referenceMode === "depicted" || ids.size <= 1,
-    useUserReference: settings.includeUserReference === true && plan.user_visible === true && resolveStoryIllustrationReferences(characterId, focusId).hasUserReference,
+    useCharacterReference,
+    useUserReference: useCharacterReference && settings.includeUserReference === true
+      && plan.user_visible === true && references.hasUserReference,
   } };
 }
 
 export function resolveStoryIllustrationReferences(leadId: string, characterId: string) {
   const settings = resolveConfiguredImageGenerationSettings(leadId, "story");
   const user = resolveUserIdentity(leadId, "story");
-  const characterRef = settings.characterReferences?.[characterId];
-  const userRef = user?.id ? settings.userReferences?.[user.id] : undefined;
+  const characterRef = settings.provider === "novelai" ? undefined : settings.characterReferences?.[characterId];
+  const userRef = settings.provider !== "novelai" && user?.id ? settings.userReferences?.[user.id] : undefined;
   return {
     settings, user,
+    characterAssetId: characterRef?.enabled !== false ? characterRef?.assetId : undefined,
+    userAssetId: userRef?.enabled !== false ? userRef?.assetId : undefined,
     hasCharacterReference: Boolean(characterRef?.assetId && characterRef.enabled !== false),
     hasUserReference: Boolean(userRef?.assetId && userRef.enabled !== false),
   };
 }
 
 export async function generateStoryIllustrationImage(leadId: string, details: StoryIllustrationDetails, extraPrompt: string | undefined, signal: AbortSignal) {
-  const { settings, user, hasCharacterReference, hasUserReference } = resolveStoryIllustrationReferences(leadId, details.characterId);
-  const depicted = details.referenceMode === "depicted";
-  const characterReference = !depicted && details.referenceMode !== "text" && details.useCharacterReference;
-  const userReference = details.referenceMode !== "text" && details.useUserReference;
+  const { settings, user, characterAssetId, userAssetId } = resolveStoryIllustrationReferences(leadId, details.characterId);
   if (!settings.enabled) throw new Error("请先启用生图配置。");
-  if (characterReference && !hasCharacterReference) throw new Error("请先为角色配置参考图，或取消使用角色参考图。");
-  if (!depicted && userReference && !hasUserReference) throw new Error("请先配置用户参考图，或取消使用用户参考图。");
+  const depicted = details.referenceMode === "depicted";
+  const single = details.referenceMode === undefined;
+  const characterReference = single && details.useCharacterReference
+    && Boolean(characterAssetId && await getChatImageFromIndexedDB(characterAssetId));
+  const userReference = details.useUserReference && (depicted || (characterReference
+    && Boolean(userAssetId && await getChatImageFromIndexedDB(userAssetId))));
   const description = [
     "生成单幅 4:3 横向剧情插图。",
     SCENE_IMAGE_ORIENTATION_GUIDANCE,
@@ -100,7 +110,7 @@ export async function generateStoryIllustrationImage(leadId: string, details: St
   throwIfAborted(signal);
   const explicitReferenceImages = depicted ? await depictedImageReferences({ appId: "story", leadId,
     participantIds: details.participantIds ?? [leadId], depictedCharacterIds: details.depictedCharacterIds,
-    userVisible: details.userVisible, includeUser: details.useUserReference, signal }) : undefined;
+    userVisible: details.userVisible, includeUser: userReference, signal }) : undefined;
   const image = await generateImageFromConfiguredApi({
     characterId: details.characterId, appId: "story", description, settings,
     explicitReferenceImages,

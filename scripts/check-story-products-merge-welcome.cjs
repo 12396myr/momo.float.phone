@@ -43,11 +43,77 @@ async function main(){
   await tick();await story.mergeStoryBranchesIntoMain('single','a',[imageBranch.id],false);await products.collectStoryImageProducts();assert.equal(products.loadImageProducts().length,2,'merging a transcript does not duplicate its gallery images');
   const retained=products.loadImageProducts()[0];await media.deleteMediaRef(retained.mediaRef);assert.ok((await media.loadMediaBlob(retained.mediaRef)).blob.size,'gallery protects original media from source cleanup');
   await story.deleteStorySessionsPersisted([imageBranch.id]);assert.equal(products.loadImageProducts().length,2,'deleting a story retains its gallery');
+  const group=story.createStoryGroup(['a','b'],'周末小队');
+  const groupMain=await story.createStorySessionWithOpeningMemory('a',{ownerType:'group',ownerId:group.id,participantIds:['a','b']});
+  const mainImageMessage=put(mainSession.id,'单人主线');
+  const groupImageMessage=put(groupMain.id,'组内主线');
+  await tick();
+  await act(async()=>actions.regenerate(mainImageMessage,details));
+  await act(async()=>actions.regenerate(groupImageMessage,details));
   await act(async()=>root.unmount());root=createRoot(host);
   const Gallery=load('components/story/story-products.tsx').StoryProducts;
-  await act(async()=>{root.render(React.createElement(Gallery,{ownerKey:'single:a',onBack(){}}));await tick();});
-  assert.equal(host.querySelectorAll('.story-products-grid article').length,2);assert.equal(host.querySelectorAll('.story-products-grid button').length,4);
-  const open=host.querySelector('.story-product-open');await act(async()=>open.click());assert.ok(host.querySelector('[aria-label="剧情成品原图"]'));await act(async()=>root.unmount());
+  await act(async()=>{root.render(React.createElement(Gallery,{initialCharacterId:'a',characters:chars,groups:[group],onBack(){}}));await tick();});
+  assert.equal(host.querySelectorAll('.story-products-grid article').length,4);
+  assert.match(host.textContent,/分线「图片分线」/,'archived products keep their original branch label');
+  assert.match(host.textContent,/单人 · 主线剧情/);
+  assert.match(host.textContent,/周末小队 · 主线剧情/);
+  const groupFilter=[...host.querySelectorAll('.story-products-filters button')].find(button=>button.textContent==='多人组');
+  await act(async()=>groupFilter.click());
+  assert.equal(host.querySelectorAll('.story-products-grid article').length,1);
+  const characterPicker=host.querySelector('select[aria-label="查看角色的生图成品"]');
+  await act(async()=>props(characterPicker).onChange({target:{value:'b'}}));
+  assert.equal(host.querySelectorAll('.story-products-grid article').length,1,'another group participant sees the same group product');
+  assert.match(host.textContent,/周末小队 · 主线剧情/);
+  const open=host.querySelector('.story-product-open');await act(async()=>open.click());
+  assert.ok(host.querySelector('[aria-label="剧情成品原图"]'));await act(async()=>root.unmount());
+
+  // The actual settings page gates the expandable control and saves the entire image configuration.
+  const Settings=load('components/story/story-settings-page.tsx').StorySettingsPage;
+  const illustration={enabled:true,interval:3,placement:'middle',descriptionPrompt:'画面描述词',extraPrompt:'生图词',referenceMode:'depicted',includeUserReference:true,skipNsfw:true};
+  const settingsProps={characters:chars,groups:[group],activeCharacterId:'a',activeGroupId:group.id,ownerSessions:[groupMain],activeSessionId:groupMain.id,
+    userName:'用户',uiPrefs:{},settings:{},globalSettings:{...story.loadStoryGlobalSettings(),illustration},schemeRepo:story.loadStorySchemeRepository(),
+    boundPreset:null,foldTags:'',contextExcludedTags:'',customCSS:'',
+    onSettingsChange(){},onUiPrefsChange(){},onTagsChange(){},onCustomCSSChange(){}};
+  let applied;
+  settingsProps.onGlobalSettingsChange=value=>{applied=value;};
+  root=createRoot(host);await act(async()=>root.render(React.createElement(Settings,settingsProps)));
+  const referenceTrigger=host.querySelector('.story-image-reference-trigger');
+  assert.ok(referenceTrigger);assert.equal(referenceTrigger.getAttribute('aria-expanded'),'false');
+  await act(async()=>referenceTrigger.click());assert.equal(referenceTrigger.getAttribute('aria-expanded'),'true');
+  const textOption=[...host.querySelectorAll('.story-image-reference-options button')].find(button=>button.textContent==='纯文字生图');
+  await act(async()=>textOption.click());assert.equal(applied.illustration.referenceMode,'text');
+  assert.equal(referenceTrigger.getAttribute('aria-expanded'),'false');
+  window.prompt=()=> '生图预设';
+  const savePreset=[...host.querySelectorAll('button')].find(button=>button.textContent==='保存并命名');
+  await act(async()=>savePreset.click());
+  assert.deepEqual(story.loadStorySettingsPresets()[0].globalSettings.illustration,illustration);
+  await act(async()=>root.render(React.createElement(Settings,{...settingsProps,activeGroupId:'',ownerSessions:[mainSession],activeSessionId:mainSession.id,
+    globalSettings:{...settingsProps.globalSettings,illustration:{enabled:false}}})));
+  assert.equal(host.querySelector('.story-image-reference-trigger'),null);
+  const applyPreset=[...host.querySelectorAll('button')].find(button=>button.textContent==='应用');
+  await act(async()=>applyPreset.click());assert.deepEqual(applied.illustration,illustration);
+  await act(async()=>root.render(React.createElement(Settings,{...settingsProps,activeGroupId:'',ownerSessions:[mainSession],activeSessionId:mainSession.id})));
+  assert.equal(host.querySelector('.story-image-reference-trigger'),null);assert.match(host.textContent,/暂无可用角色参考图/);
+  assert.ok(![...host.querySelectorAll('.story-pagination-summary button')].some(button=>button.textContent.includes('删除分线')));
+  await act(async()=>root.unmount());
+
+  // Simulate a launcher gesture against measured bounds and confirm persistence on remount.
+  const Launcher=load('components/story/story-floating-phone-button.tsx').StoryFloatingPhoneButton;
+  let opened=0;
+  const hostRef={current:{getBoundingClientRect:()=>({left:0,top:0,width:320,height:600})}};
+  const launcher=React.createElement(Launcher,{hostRef,onOpen:()=>opened++},'小手机');
+  root=createRoot(host);await act(async()=>root.render(launcher));
+  const launcherButton=host.querySelector('button');
+  launcherButton.getBoundingClientRect=()=>({left:260,top:450,width:44,height:44});
+  launcherButton.setPointerCapture=()=>{};
+  const pointer={currentTarget:launcherButton,clientX:270,clientY:460,pointerId:1,isPrimary:true,button:0,stopPropagation(){}};
+  await act(async()=>{props(launcherButton).onPointerDown(pointer);props(launcherButton).onPointerMove({...pointer,clientX:500,clientY:900});props(launcherButton).onPointerUp(pointer);});
+  props(launcherButton).onClick({detail:1,stopPropagation(){}});
+  assert.equal(opened,0);assert.equal(launcherButton.style.left,'100%');assert.equal(launcherButton.style.top,'100%');
+  await act(async()=>root.unmount());root=createRoot(host);await act(async()=>root.render(launcher));
+  const restoredButton=host.querySelector('button');assert.equal(restoredButton.style.left,'100%');
+  await act(async()=>restoredButton.click());assert.equal(opened,1);
+  await act(async()=>root.unmount());
   // The actual pagination settings open a confirmation immediately and keep it open on failure.
   const extra=await story.createStorySessionWithOpeningMemory('a',{branchId:'ui-merge',inheritRecentMemory:true});put(extra.id,'UI合并内容');await tick();
   const Manager=load('components/story/story-pagination-manager.tsx').StoryPaginationManager;let calls=0,removeSources;
@@ -63,7 +129,7 @@ async function main(){
   let time=now(),timer,done=0;Date.now=()=>time;window.setInterval=callback=>{timer=callback;return 999;};window.clearInterval=()=>{};
   Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});
   const onDone=()=>done++;root=createRoot(host);await act(async()=>root.render(React.createElement(Welcome.UpdateWelcomeAnnouncement,{onDone})));
-  assert.match(host.textContent,/世界地图/);assert.match(host.textContent,/反查岗/);assert.ok(host.querySelector('footer button').disabled);
+  assert.match(host.textContent,/世界地图/);assert.match(host.textContent,/反查岗/);assert.match(host.textContent,/图片专项备份/);assert.equal(host.querySelectorAll('details, summary').length,0);assert.ok(host.querySelector('footer button').disabled);
   await act(async()=>{time+=9000;timer();});assert.match(host.querySelector('footer button').textContent,/1 秒/);
   Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});document.dispatchEvent(new Event('visibilitychange'));
   await act(async()=>{time+=60000;timer();});assert.ok(host.querySelector('footer button').disabled);

@@ -8,6 +8,7 @@ import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { StoryPaginationManager, type StoryBranchCreateInput } from "@/components/story/story-pagination-manager";
 import { StoryImageReferenceChoice } from "./story-image-reference-choice";
 import { StoryProducts } from "./story-products";
+import { resolveStoryIllustrationReferences } from "@/lib/story-illustration";
 import { downloadFile } from "@/lib/download-utils";
 import type { Character } from "@/lib/character-types";
 import type { PresetConfig } from "@/lib/settings-types";
@@ -206,7 +207,13 @@ function SettingCard({ title, hint, children }: { title: string; hint?: string; 
   );
 }
 
-function StoryIllustrationSettingsFields({ settings, onChange }: { settings: StoryIllustrationSettings; onChange: (settings: StoryIllustrationSettings) => void }) {
+function StoryIllustrationSettingsFields({ settings, isGroup, characterId, onChange }: {
+  settings: StoryIllustrationSettings;
+  isGroup: boolean;
+  characterId: string;
+  onChange: (settings: StoryIllustrationSettings) => void;
+}) {
+  const hasReference = !isGroup && resolveStoryIllustrationReferences(characterId, characterId).hasCharacterReference;
   const interval = settings.interval ?? STORY_ILLUSTRATION_INTERVAL;
   return <>
     <label className="story-settings-field">
@@ -237,9 +244,11 @@ function StoryIllustrationSettingsFields({ settings, onChange }: { settings: Sto
       <textarea value={settings.extraPrompt ?? ""} maxLength={3000} placeholder="例如偏冷的自然光，保留胶片质感"
         onChange={event => onChange({ ...settings, extraPrompt: event.target.value })} />
     </label>
-    <StoryImageReferenceChoice value={settings.referenceMode} onChange={referenceMode => onChange({ ...settings, referenceMode })}/>
-    <ToggleRow title="合照时加入用户参考图" checked={settings.includeUserReference === true}
-      onChange={includeUserReference => onChange({ ...settings, includeUserReference })} />
+    {isGroup ? <StoryImageReferenceChoice value={settings.referenceMode} onChange={referenceMode => onChange({ ...settings, referenceMode })}/>
+      : <p className="story-settings-note">{hasReference ? "角色出镜时自动使用参考图" : "暂无可用角色参考图 · 纯文字生图"}</p>}
+    {(isGroup ? settings.referenceMode === "depicted" : hasReference) &&
+      <ToggleRow title="合照时加入用户参考图" checked={settings.includeUserReference === true}
+        onChange={includeUserReference => onChange({ ...settings, includeUserReference })} />}
     <ToggleRow title="生图前跳过 NSFW 场景" checked={settings.skipNsfw === true}
       onChange={skipNsfw => onChange({ ...settings, skipNsfw })} />
     <p className="story-settings-note">到设定轮数时，文字模型随正文一起写画面描述和场景判定，符合条件时再调用图片模型。自动配图默认使用 4:3 横向构图和已启用的角色参考图。</p>
@@ -540,7 +549,10 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
       name,
       settings: JSON.parse(JSON.stringify(normalized)) as StoryCharacterSettings,
       uiPrefs: JSON.parse(JSON.stringify(props.uiPrefs)) as StoryUiPrefs,
-      globalSettings: { ...props.globalSettings },
+      globalSettings: {
+        ...props.globalSettings,
+        illustration: { ...props.globalSettings.illustration, enabled: props.globalSettings.illustration?.enabled === true },
+      },
       customCSS: props.customCSS || "",
       foldTags: props.foldTags,
       contextExcludedTags: props.contextExcludedTags,
@@ -560,7 +572,12 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
     if (!preset) return;
     props.onSettingsChange(JSON.parse(JSON.stringify(preset.settings)) as StoryCharacterSettings);
     props.onUiPrefsChange(JSON.parse(JSON.stringify(preset.uiPrefs)) as StoryUiPrefs);
-    props.onGlobalSettingsChange({ ...preset.globalSettings });
+    props.onGlobalSettingsChange({
+      ...preset.globalSettings,
+      illustration: preset.globalSettings.illustration
+        ? { ...preset.globalSettings.illustration }
+        : props.globalSettings.illustration,
+    });
     props.onTagsChange(preset.foldTags, preset.contextExcludedTags);
     props.onCustomCSSChange(preset.customCSS || "");
   };
@@ -621,7 +638,9 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
     });
   };
 
-  if (productsOpen) return <StoryProducts ownerKey={selectedSession ? `${selectedSession.ownerType || "single"}:${selectedSession.ownerId || selectedSession.characterId}` : `single:${props.activeCharacterId}`} onBack={() => setProductsOpen(false)}/>;
+  if (productsOpen) return <StoryProducts
+    initialCharacterId={selectedSession?.characterId || props.activeCharacterId}
+    characters={props.characters} groups={props.groups} onBack={() => setProductsOpen(false)}/>;
   if (wallpaperOpen) {
     return (
       <div className="story-settings-page story-wallpaper-page">
@@ -685,7 +704,7 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
             <button type="button" className="story-font-apply" onClick={saveCurrentSettingsPreset}><Save size={14} />{activeSettingsPresetId ? "覆盖/另存" : "保存并命名"}</button>
             {activeSettingsPresetId ? <button type="button" className="story-font-reset" onClick={deleteSettingsPreset}>删除预设</button> : null}
           </div>
-          <p className="story-settings-note">包含通用生成能力、文风/人称/字数、额外要求、语音、字体、自动阅读、快捷面板、剧情尾部、悬浮小手机、CSS 与折叠规则。</p>
+          <p className="story-settings-note">包含剧情生图设置（检查间隔、插图位置、提示词、参考图选项和跳过 NSFW），以及文风、语音、字体、快捷面板、悬浮小手机、CSS 等剧情设置。</p>
         </SettingCard>
 
         <SettingCard title="通用生成能力" hint="这里的开关由所有角色、多人组、主线和分线共同使用">
@@ -710,10 +729,16 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
         </SettingCard>
 
         <SettingCard title="剧情生图">
-          <button type="button" className="story-settings-toggle-row" onClick={() => setProductsOpen(true)}><span><strong>生图成品</strong><small>查看全部已保存图片与历史版本，双列展示并保存原图</small></span><ChevronLeftIcon width={16} style={{transform:"rotate(180deg)"}}/></button>
+          <div className="story-pagination-summary story-products-entry">
+            <button type="button" onClick={() => setProductsOpen(true)}>
+              <strong>生图成品</strong><ChevronLeftIcon width={16} style={{ transform: "rotate(180deg)" }} aria-hidden="true"/>
+            </button>
+          </div>
           <ToggleRow title="开启剧情生图" checked={props.globalSettings.illustration?.enabled === true}
             onChange={(enabled) => props.onGlobalSettingsChange({ ...props.globalSettings, illustration: { ...props.globalSettings.illustration, enabled } })} />
           {props.globalSettings.illustration?.enabled && <StoryIllustrationSettingsFields settings={props.globalSettings.illustration}
+            isGroup={selectedSession?.ownerType === "group" || (!selectedSession && Boolean(props.activeGroupId))}
+            characterId={selectedSession?.characterId || props.activeCharacterId}
             onChange={illustration => props.onGlobalSettingsChange({ ...props.globalSettings, illustration })} />}
         </SettingCard>
 
@@ -852,7 +877,7 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
         </SettingCard>
 
         <SettingCard title="悬浮小手机" hint="开启后剧情正文右侧出现手机悬浮球">
-          <ToggleRow title="启用悬浮小手机" detail={independentStory ? "独立剧情中只显示未连接外壳，不绑定或同步任何线上聊天" : "居中打开窄版小手机，显示与当前角色的线上聊天记录"} checked={Boolean(normalized.floatingPhoneEnabled)} onChange={(value) => patchSettings({ floatingPhoneEnabled: value })} />
+          <ToggleRow title="启用悬浮小手机" detail={independentStory ? "独立剧情中只显示未连接外壳，不绑定或同步任何线上聊天" : "轻点图标打开小手机，按住可移动图标"} checked={Boolean(normalized.floatingPhoneEnabled)} onChange={(value) => patchSettings({ floatingPhoneEnabled: value })} />
           <ToggleRow title="聊天记录衔接剧情上下文" detail={independentStory ? "独立剧情已强制隔离，线上私聊、群聊和小手机内容都不会进入上下文" : "生成剧情时带入小手机最近的线上消息"} checked={!independentStory && Boolean(normalized.floatingPhoneInContext)} disabled={independentStory} onChange={(value) => patchSettings({ floatingPhoneInContext: value })} />
         </SettingCard>
 

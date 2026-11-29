@@ -369,6 +369,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_story_scheme_repo_v1",
           "ai_phone_story_appearance_presets_v1",
           "ai_phone_story_floating_phone_scale_v1",
+          "ai_phone_story_floating_phone_position_v1",
           "map_adventure_interaction_config_v1",
           "map_dm_prompts",
           "map_dm_token_config",

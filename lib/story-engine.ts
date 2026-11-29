@@ -62,6 +62,7 @@ export type StoryGenerationOptions = {
   floatingChatContext?: string;
   /** 多人剧情角色列表；第一个角色仍作为 API、预设和语音绑定的主角色。 */
   participantIds?: string[];
+  storyOwnerType?: "single" | "group";
   storyMemory?: {
     independent?: boolean;
     inheritRecentMemory?: boolean;
@@ -332,7 +333,7 @@ export async function generateStoryCompletion(
     storySummary: parsed.summaryText,
     regexSignature,
     parserVersion: STORY_PARSER_VERSION,
-    illustration: illustrationSettings ? readStoryIllustration(rawOutput, illustrationSettings, characterId, options?.participantIds) : undefined,
+    illustration: illustrationSettings ? readStoryIllustration(rawOutput, illustrationSettings, characterId, options?.participantIds, options?.storyOwnerType) : undefined,
     promptMessages: llmMessages,
     model: apiConfig.defaultModel,
     presetName: preset?.name || "默认预设",

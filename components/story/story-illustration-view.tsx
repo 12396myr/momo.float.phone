@@ -9,9 +9,10 @@ import { ShownImage } from "@/components/ui/shown-image";
 import { generatedImageFilename } from "@/lib/image-generation-service";
 import { loadMediaBlob } from "@/lib/media-cache-storage";
 import { resolveStoryIllustrationReferences } from "@/lib/story-illustration";
-import type { StoryIllustration, StoryIllustrationDetails } from "@/lib/story-storage";
+import { loadStoryGlobalSettings, type StoryIllustration, type StoryIllustrationDetails } from "@/lib/story-storage";
 
-export function StoryIllustrationView({ leadId, illustration, pending, onRegenerate, selecting, participantIds = [], sourceId, identityId }: {
+export function StoryIllustrationView({ leadId, illustration, pending, onRegenerate, selecting, isGroup, participantIds = [], sourceId, identityId }: {
+  isGroup: boolean;
   participantIds?: string[];
   sourceId?: string;
   identityId?: string | null;
@@ -54,13 +55,17 @@ export function StoryIllustrationView({ leadId, illustration, pending, onRegener
     const { hasCharacterReference, hasUserReference } = resolveStoryIllustrationReferences(leadId, focusId);
     closePreview();
     setError("");
+    const settings = loadStoryGlobalSettings().illustration;
+    const referenceMode = isGroup ? original?.referenceMode ?? settings?.referenceMode ?? "text" : undefined;
+    const characterInFrame = !original?.depictedCharacterIds || original.depictedCharacterIds.includes(focusId);
     setDraft({
       characterId: focusId,
-      referenceMode: original?.referenceMode ?? (participantIds.length > 1 ? "text" : undefined),
+      referenceMode,
       participantIds: [leadId,...participantIds], depictedCharacterIds: original?.depictedCharacterIds, userVisible: original?.userVisible,
       description: original?.description ?? "",
-      useCharacterReference: original?.referenceMode !== "text" && hasCharacterReference && (original?.useCharacterReference ?? true),
-      useUserReference: original?.referenceMode !== "text" && hasUserReference && (original?.useUserReference ?? false),
+      useCharacterReference: isGroup ? referenceMode === "depicted" : hasCharacterReference && characterInFrame,
+      useUserReference: (!isGroup || referenceMode === "depicted") && hasUserReference
+        && (original?.useUserReference ?? (settings?.includeUserReference === true && original?.userVisible === true)),
     });
   }
 
@@ -69,8 +74,8 @@ export function StoryIllustrationView({ leadId, illustration, pending, onRegener
     setError("");
     try {
       await onRegenerate({ ...draft, description: draft.description.trim(),
-        useCharacterReference: draft.referenceMode === "depicted" || draft.useCharacterReference && references?.hasCharacterReference === true,
-        useUserReference: draft.referenceMode === "depicted" ? draft.useUserReference : draft.useUserReference && references?.hasUserReference === true,
+        useCharacterReference: isGroup ? draft.referenceMode === "depicted" : draft.useCharacterReference,
+        useUserReference: draft.referenceMode !== "text" && draft.useUserReference && references?.hasUserReference === true,
       });
       setDraft(undefined);
       setShowPreview(true);
@@ -101,7 +106,7 @@ export function StoryIllustrationView({ leadId, illustration, pending, onRegener
       value={draft.description}
       descriptionLabel="画面描述"
       textOnly={draft.referenceMode === "text"}
-      hideReferenceControls={draft.referenceMode === "depicted"}
+      hideReferenceControls
       userReferenceLabel="使用用户参考图（用户出镜）"
       onChange={description => setDraft({ ...draft, description })}
       useReferenceImage={draft.useCharacterReference}
@@ -114,6 +119,32 @@ export function StoryIllustrationView({ leadId, illustration, pending, onRegener
       error={error}
       onConfirm={() => void regenerate()}
       onCancel={() => { if (!pending) setDraft(undefined); }}
-    >{(participantIds.length > 1 || draft.referenceMode === "depicted") && <fieldset disabled={pending}><legend>这张图的人物参考</legend><StoryImageReferenceChoice value={draft.referenceMode} disabled={pending} onChange={referenceMode=>setDraft({...draft,referenceMode})}/>{draft.referenceMode === "depicted" && <>{[...new Set([leadId,...participantIds])].map(id=><label key={id}><input type="checkbox" checked={draft.depictedCharacterIds?.includes(id)===true} onChange={event=>setDraft({...draft,depictedCharacterIds:event.target.checked?[...(draft.depictedCharacterIds??[]),id]:(draft.depictedCharacterIds??[]).filter(value=>value!==id)})}/>{loadCharacters().find(item=>item.id===id)?.name ?? id}</label>)}<button type="button" onClick={()=>setDraft({...draft,depictedCharacterIds:[]})}>环境空镜（不附人物图）</button><label><input type="checkbox" checked={draft.userVisible===true} onChange={event=>setDraft({...draft,userVisible:event.target.checked})}/>用户本人出镜</label><label><input type="checkbox" checked={draft.useUserReference} onChange={event=>setDraft({...draft,useUserReference:event.target.checked})}/>使用用户参考图</label></>}</fieldset>}</GeneratedImagePromptDialog>, document.body)}
+    >
+      {isGroup ? <>
+        <StoryImageReferenceChoice value={draft.referenceMode} disabled={pending}
+          onChange={referenceMode => setDraft({ ...draft, referenceMode })}/>
+        {draft.referenceMode === "depicted" && <fieldset disabled={pending}>
+          <legend>这张图的出镜人物</legend>
+          {[...new Set([leadId, ...participantIds])].map(id => <label key={id} className="chat-generated-image-prompt-check">
+            <input type="checkbox" checked={draft.depictedCharacterIds?.includes(id) === true} onChange={event =>
+              setDraft({ ...draft, depictedCharacterIds: event.target.checked
+                ? [...(draft.depictedCharacterIds ?? []), id]
+                : (draft.depictedCharacterIds ?? []).filter(value => value !== id) })
+            }/>{loadCharacters().find(item => item.id === id)?.name ?? id}
+          </label>)}
+          <button type="button" onClick={() => setDraft({ ...draft, depictedCharacterIds: [] })}>环境空镜（不附人物图）</button>
+          <label className="chat-generated-image-prompt-check">
+            <input type="checkbox" checked={draft.userVisible === true}
+              onChange={event => setDraft({ ...draft, userVisible: event.target.checked })}/>用户本人出镜
+          </label>
+          {draft.userVisible && references?.hasUserReference && <label className="chat-generated-image-prompt-check">
+            <input type="checkbox" checked={draft.useUserReference}
+              onChange={event => setDraft({ ...draft, useUserReference: event.target.checked })}/>使用用户参考图
+          </label>}
+        </fieldset>}
+      </> : <p className="chat-generated-image-prompt-empty-hint">
+        {draft.useCharacterReference ? "自动使用角色参考图。" : "纯文字生图。"}
+      </p>}
+    </GeneratedImagePromptDialog>, document.body)}
   </>;
 }

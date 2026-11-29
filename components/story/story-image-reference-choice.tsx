@@ -1,10 +1,44 @@
 "use client";
+
+import { useId, useRef, useState } from "react";
+import { ChevronDown } from "lucide-react";
 import "@/styles/story-image-tools.css";
+
+const OPTIONS = [
+  { value: "text", label: "纯文字生图" },
+  { value: "depicted", label: "按出镜角色" },
+] as const;
+
 export function StoryImageReferenceChoice({ value = "text", onChange, disabled }: {
-  value?: "text" | "depicted"; onChange: (value: "text" | "depicted") => void; disabled?: boolean;
+  value?: "text" | "depicted";
+  onChange: (value: "text" | "depicted") => void;
+  disabled?: boolean;
 }) {
-  return <fieldset className="story-image-reference" disabled={disabled}><legend>人物参考方式</legend><div role="group" aria-label="人物参考方式">
-    <button type="button" aria-pressed={value === "text"} onClick={() => onChange("text")}><strong>纯文字生图{value === "text" ? " ✓" : ""}</strong><small>按画面描述生成，不附人物参考图</small></button>
-    <button type="button" aria-pressed={value === "depicted"} onClick={() => onChange("depicted")}><strong>按出镜角色{value === "depicted" ? " ✓" : ""}</strong><small>只使用本张画面实际出现角色的参考图</small></button>
-  </div></fieldset>;
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const id = useId();
+
+  function close() {
+    setOpen(false);
+    trigger.current?.focus();
+  }
+
+  return <div className="story-image-reference" onKeyDown={event => {
+    if (open && event.key === "Escape") {
+      event.stopPropagation();
+      close();
+    }
+  }}>
+    <button ref={trigger} className="story-image-reference-trigger" type="button" disabled={disabled}
+      aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+      <span>人物参考方式</span>
+      <span>{OPTIONS.find(option => option.value === value)?.label}<ChevronDown size={15}/></span>
+    </button>
+    <div id={id} className="story-image-reference-options" role="group" aria-label="人物参考方式选项" hidden={!open}>
+      {OPTIONS.map(option => <button key={option.value} type="button" aria-pressed={value === option.value}
+        disabled={disabled} onClick={() => { onChange(option.value); close(); }}>
+        <span aria-hidden="true">{value === option.value ? "✓" : ""}</span>{option.label}
+      </button>)}
+    </div>
+  </div>;
 }
