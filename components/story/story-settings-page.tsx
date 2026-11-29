@@ -6,6 +6,8 @@ import { Maximize2, Play, Download, Upload, Save, FolderOpen } from "lucide-reac
 import { TextExpandModal } from "@/components/ui/modal";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { StoryPaginationManager, type StoryBranchCreateInput } from "@/components/story/story-pagination-manager";
+import { StoryImageReferenceChoice } from "./story-image-reference-choice";
+import { StoryProducts } from "./story-products";
 import { downloadFile } from "@/lib/download-utils";
 import type { Character } from "@/lib/character-types";
 import type { PresetConfig } from "@/lib/settings-types";
@@ -48,12 +50,12 @@ type StorySettingsPageProps = {
   onGroupDelete: (groupId: string) => void;
   onSessionSelect: (sessionId: string) => void;
   onBranchCreate: (input: StoryBranchCreateInput) => void | Promise<void>;
-  onBranchDelete: (sessionIds: string[]) => void;
+  onBranchDelete: (sessionIds: string[]) => void | Promise<void>;
   onSessionUpdate: (sessionId: string, updates: Partial<StorySession>) => void;
   onExportSession: (sessionId: string) => void;
   onExportSessions: (sessionIds: string[]) => void;
   onExportAll: () => void;
-  onMergeBranches: (sessionIds: string[], deleteSources: boolean) => void;
+  onMergeBranches: (sessionIds: string[], deleteSources: boolean) => void | Promise<void>;
   onUiPrefsChange: (prefs: StoryUiPrefs) => void;
   onSettingsChange: (settings: StoryCharacterSettings) => void;
   onGlobalSettingsChange: (settings: StoryGlobalSettings) => void;
@@ -235,7 +237,7 @@ function StoryIllustrationSettingsFields({ settings, onChange }: { settings: Sto
       <textarea value={settings.extraPrompt ?? ""} maxLength={3000} placeholder="例如偏冷的自然光，保留胶片质感"
         onChange={event => onChange({ ...settings, extraPrompt: event.target.value })} />
     </label>
-    <label>多人剧情人物参考<select value={settings.referenceMode ?? "text"} onChange={event=>onChange({...settings,referenceMode:event.target.value as "text"|"depicted"})}><option value="text">纯文字生图</option><option value="depicted">按本张画面的出镜角色</option></select></label>
+    <StoryImageReferenceChoice value={settings.referenceMode} onChange={referenceMode => onChange({ ...settings, referenceMode })}/>
     <ToggleRow title="合照时加入用户参考图" checked={settings.includeUserReference === true}
       onChange={includeUserReference => onChange({ ...settings, includeUserReference })} />
     <ToggleRow title="生图前跳过 NSFW 场景" checked={settings.skipNsfw === true}
@@ -499,6 +501,7 @@ function QuickOptionsEditor({
 }
 
 export function StorySettingsPage(props: StorySettingsPageProps) {
+  const [productsOpen, setProductsOpen] = useState(false);
   const normalized = useMemo(() => normalizeSettings(props.settings, props.schemeRepo), [props.settings, props.schemeRepo]);
   const repo = props.schemeRepo;
   // 方案定义 → 公用仓库；启用选择 → 当前角色设置
@@ -618,6 +621,7 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
     });
   };
 
+  if (productsOpen) return <StoryProducts ownerKey={selectedSession ? `${selectedSession.ownerType || "single"}:${selectedSession.ownerId || selectedSession.characterId}` : `single:${props.activeCharacterId}`} onBack={() => setProductsOpen(false)}/>;
   if (wallpaperOpen) {
     return (
       <div className="story-settings-page story-wallpaper-page">
@@ -706,6 +710,7 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
         </SettingCard>
 
         <SettingCard title="剧情生图">
+          <button type="button" className="story-settings-toggle-row" onClick={() => setProductsOpen(true)}><span><strong>生图成品</strong><small>查看全部已保存图片与历史版本，双列展示并保存原图</small></span><ChevronLeftIcon width={16} style={{transform:"rotate(180deg)"}}/></button>
           <ToggleRow title="开启剧情生图" checked={props.globalSettings.illustration?.enabled === true}
             onChange={(enabled) => props.onGlobalSettingsChange({ ...props.globalSettings, illustration: { ...props.globalSettings.illustration, enabled } })} />
           {props.globalSettings.illustration?.enabled && <StoryIllustrationSettingsFields settings={props.globalSettings.illustration}

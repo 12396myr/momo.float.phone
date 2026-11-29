@@ -4,8 +4,10 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { UserRound } from "lucide-react";
 import type { FacingAsset, FacingHotspot } from "@/lib/facing-storage";
 import { getThemeAssetDataUrl } from "@/lib/theme-storage";
+import { useImageRestoreRevision } from "@/components/ui/use-image-restore-revision";
 
 export function useFacingMediaUrl(asset?: FacingAsset, playMotion = false) {
+  const restoreRevision = useImageRestoreRevision();
   const [media, setMedia] = useState<{ id: string; url: string | null }>();
   const id = playMotion ? asset?.motionMediaId ?? asset?.mediaId : asset?.mediaId;
   useEffect(() => {
@@ -16,7 +18,7 @@ export function useFacingMediaUrl(asset?: FacingAsset, playMotion = false) {
       if (current) setMedia({ id, url: null });
     });
     return () => { current = false; };
-  }, [id]);
+  }, [id, restoreRevision]);
   return media?.id === id ? media?.url : null;
 }
 

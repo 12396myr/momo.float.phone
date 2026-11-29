@@ -345,6 +345,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
     large: true,
     sources: [
       { type: "indexeddb", dbName: "AiPhoneStoryDB", label: "故事" },
+      { type: "indexeddb", dbName: "AiPhoneImageRestoreDB", stores: ["pending"], label: "待匹配图片" },
       { type: "indexeddb", dbName: "AiPhoneVnDB", label: "漫卷" },
       { type: "indexeddb", dbName: "AiPhoneMapDB", label: "地图冒险" },
       { type: "indexeddb", dbName: "AiPhoneDwellingDB", label: "住宅" },
@@ -356,6 +357,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
         label: "创作玩法配置",
         keys: [
           "ai_phone_facing_settings_v1",
+          "ai_phone_generated_image_products_v1",
           "ai_phone_facing_assets_v1",
           "ai_phone_facing_map_settings_v1",
           "ai_phone_facing_map_plans_v1",

@@ -505,6 +505,7 @@ export type StorySession = {
   /** 分线内容已经按时间复制并合并到主线，避免重复合并与重复注入。 */
   mergedIntoMainAt?: string;
   mergedIntoMainSessionId?: string;
+  legacyMergedBefore?: string;
   updatedAt: string;
   customCSS?: string;
   foldTags?: string;            // Comma-separated tag names to fold for this session.
@@ -521,6 +522,7 @@ export type StorySession = {
 export type StoryMessageRole = "user" | "assistant" | "system";
 
 export type StoryMessage = {
+  mergeOrigin?: { sessionId: string; messageId: string };
   id: string;
   sessionId: string;
   role: StoryMessageRole;
@@ -589,6 +591,11 @@ registerKvMigration(STORY_GROUPS_KEY);
 let _hydrated = false;
 let _sessionsCache: StorySession[] = [];
 let _messagesCache: StoryMessage[] = [];
+/** Restore only media fields, keeping in-flight text edits intact. */
+export function refreshStoryImageRecord(row: StoryMessage) {
+  _messagesCache = _messagesCache.map(message => message.id === row.id ? { ...message, imageRef:row.imageRef, illustration:row.illustration,
+    replyVersions:message.replyVersions?.map(version => ({...version,illustration:row.replyVersions?.find(item=>item.id===version.id)?.illustration??version.illustration})) } : message);
+}
 
 function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -965,6 +972,18 @@ export function deleteStorySessions(sessionIds: string[], options?: { allowMain?
   }).catch(() => undefined);
 }
 
+export async function deleteStorySessionsPersisted(sessionIds:string[]) {
+  await (await import("./generated-image-products")).collectStoryImageProducts();
+  const ids=new Set(sessionIds),sessions=_sessionsCache.filter(session=>ids.has(session.id)&&(session.branchId||"main")!=="main");
+  const removed=new Set(sessions.map(session=>session.id));
+  await storyDb.transaction("rw",storyDb.sessions,storyDb.messages,async()=>{
+    await storyDb.sessions.bulkDelete([...removed]);
+    for(const id of removed)await storyDb.messages.where("sessionId").equals(id).delete();
+  });
+  _sessionsCache=_sessionsCache.filter(session=>!removed.has(session.id));
+  _messagesCache=_messagesCache.filter(message=>!removed.has(message.sessionId));
+}
+
 export type MergeStoryBranchesResult = {
   mergedSessionIds: string[];
   skippedSessionIds: string[];
@@ -975,33 +994,56 @@ export type MergeStoryBranchesResult = {
  * 将用户选择的普通分线按原始时间并入主线。
  * 来源分线保留在目录中，但标记为已合并；其投影随后不再重复注入。
  */
-export function mergeStoryBranchesIntoMain(ownerType: StoryOwnerType, ownerId: string, sourceSessionIds: string[]): MergeStoryBranchesResult {
-  const sessions = loadStorySessionsForOwner(ownerType, ownerId);
-  const main = sessions.find((session) => (session.branchId || "main") === "main");
-  if (!main) return { mergedSessionIds: [], skippedSessionIds: sourceSessionIds, copiedMessageCount: 0 };
-  const requested = new Set(sourceSessionIds);
-  const sources = sessions.filter((session) => requested.has(session.id) && (session.branchId || "main") !== "main");
-  const eligible = sources.filter((session) => !session.independentStory && !session.mergedIntoMainAt);
-  const skippedSessionIds = sources.filter((session) => !eligible.includes(session)).map((session) => session.id);
-  const existing = loadStoryMessages(main.id);
-  const copied = eligible.flatMap((source) => loadStoryMessages(source.id).map((message) => ({
-    ...message,
-    id: generateId("story_merge"),
-    sessionId: main.id,
-  })));
-  if (copied.length) {
-    replaceStoryMessages(main.id, [...existing, ...copied].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)));
-  }
+function pendingBranchMessages(session: StorySession, main: StorySession): StoryMessage[] {
+  const copied = new Set(loadStoryMessages(main.id).filter(message => message.mergeOrigin?.sessionId === session.id).map(message => message.mergeOrigin!.messageId));
+  const legacyBefore = session.legacyMergedBefore || (copied.size === 0 ? session.mergedIntoMainAt : undefined);
+  return loadStoryMessages(session.id).filter(message => !copied.has(message.id)
+    && (!legacyBefore || message.createdAt > legacyBefore));
+}
+
+export function pendingStoryBranchIds(sessions: StorySession[]): string[] {
+  const main = sessions.find(session => (session.branchId || "main") === "main");
+  if (!main) return [];
+  return sessions.filter(session => (session.branchId || "main") !== "main" && !session.independentStory && pendingBranchMessages(session, main).length > 0).map(session => session.id);
+}
+
+/** Save the main and source records in one transaction. Retained branches can add new messages later. */
+export async function mergeStoryBranchesIntoMain(ownerType: StoryOwnerType, ownerId: string, sourceSessionIds: string[], removeSources = false): Promise<MergeStoryBranchesResult> {
+  await (await import("./generated-image-products")).collectStoryImageProducts();
+  const sessions = loadStorySessionsForOwner(ownerType, ownerId), requested = new Set(sourceSessionIds);
+  const main = sessions.find(session => (session.branchId || "main") === "main");
+  if (!main) throw new Error("找不到主线剧情，请重新打开目录。");
+  if ([...requested].some(id => !sessions.some(session => session.id === id && id !== main.id && !session.independentStory))) throw new Error("只能合并当前角色或多人组的普通分线。");
+  const eligible = sessions.filter(session => requested.has(session.id) && pendingBranchMessages(session, main).length);
+  if (!eligible.length) return { mergedSessionIds: [], skippedSessionIds: [...requested], copiedMessageCount: 0 };
+  const touched = [main, ...eligible];
+  const snapshot = new Map(touched.map(session => [session.id, loadStoryMessages(session.id)]));
+  const copied = eligible.flatMap(session => pendingBranchMessages(session, main).map(message => ({ ...message,
+    id: generateId("story_merge"), sessionId: main.id, mergeOrigin: { sessionId: session.id, messageId: message.id } })));
   const mergedAt = new Date().toISOString();
-  for (const source of eligible) {
-    updateStorySession(source.id, { mergedIntoMainAt: mergedAt, mergedIntoMainSessionId: main.id });
-  }
-  if (eligible.length) updateStorySession(main.id, { updatedAt: mergedAt });
-  return {
-    mergedSessionIds: eligible.map((session) => session.id),
-    skippedSessionIds,
-    copiedMessageCount: copied.length,
-  };
+  const nextMain = { ...main, updatedAt: mergedAt, completedRounds: [...snapshot.get(main.id)!, ...copied].filter(message => message.role === "assistant").length };
+  const nextSources = eligible.map(session => ({ ...session, mergedIntoMainAt: mergedAt, mergedIntoMainSessionId: main.id,
+    legacyMergedBefore:session.legacyMergedBefore || (snapshot.get(main.id)!.some(message=>message.mergeOrigin?.sessionId===session.id)?undefined:session.mergedIntoMainAt) }));
+  const fingerprint = (messages: StoryMessage[]) => JSON.stringify(messages.slice().sort((a,b) => a.id.localeCompare(b.id)));
+  await storyDb.transaction("rw", storyDb.sessions, storyDb.messages, async () => {
+    for (const session of touched) {
+      const stored = await storyDb.sessions.get(session.id);
+      const messages = await storyDb.messages.where("sessionId").equals(session.id).toArray();
+      if (JSON.stringify(stored) !== JSON.stringify(session) || fingerprint(messages) !== fingerprint(snapshot.get(session.id)!)
+        || fingerprint(loadStoryMessages(session.id)) !== fingerprint(snapshot.get(session.id)!)) throw new Error("剧情有新内容，请重新确认合并。");
+    }
+    await storyDb.messages.bulkPut(copied);
+    await storyDb.sessions.put(nextMain);
+    if (removeSources) {
+      await storyDb.sessions.bulkDelete(eligible.map(session => session.id));
+      await storyDb.messages.bulkDelete(eligible.flatMap(session => snapshot.get(session.id)!.map(message => message.id)));
+    } else await storyDb.sessions.bulkPut(nextSources);
+    if (touched.some(session => fingerprint(loadStoryMessages(session.id)) !== fingerprint(snapshot.get(session.id)!))) throw new Error("剧情有新内容，请重新确认合并。");
+  });
+  const removed = new Set(removeSources ? eligible.map(session => session.id) : []);
+  _messagesCache = [..._messagesCache.filter(message => !removed.has(message.sessionId)), ...copied];
+  _sessionsCache = _sessionsCache.filter(session => !removed.has(session.id)).map(session => session.id === main.id ? nextMain : nextSources.find(source => source.id === session.id) ?? session);
+  return { mergedSessionIds: eligible.map(session => session.id), skippedSessionIds: [...requested].filter(id => !eligible.some(session => session.id === id)), copiedMessageCount: copied.length };
 }
 
 function sanitizeStoryGroup(raw: unknown): StoryGroup | null {
@@ -1256,7 +1298,6 @@ export function loadStoryProjectionEntries(
   const sessions = _sessionsCache.filter((item) => {
     const participants = item.participantIds?.length ? item.participantIds : [item.characterId];
     if (!participants.includes(characterId)) return false;
-    if (item.mergedIntoMainAt && (item.branchId || "main") !== "main") return false;
     if (options?.includeUnmemorized) return true;
     if ((item.branchId || "main") === "main") return true;
     if (item.independentStory) return Boolean(item.includedInMemoryAt);
@@ -1268,11 +1309,18 @@ export function loadStoryProjectionEntries(
   const sessionOrder = new Map(sessions.map((session, index) => [session.id, index]));
   const messages = _messagesCache.filter(message => sessionOrder.has(message.sessionId))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || sessionOrder.get(a.sessionId)! - sessionOrder.get(b.sessionId)!);
+  const copiedOrigins = new Set(_messagesCache.filter(message => message.mergeOrigin).map(message => JSON.stringify([message.mergeOrigin!.sessionId, message.mergeOrigin!.messageId])));
+  const copiedSessions = new Set(_messagesCache.flatMap(message => message.mergeOrigin ? [message.mergeOrigin.sessionId] : []));
+  const legacyWatermarks = new Map(sessions.filter(session => (session.branchId || "main") !== "main").map(session => [session.id,
+    session.legacyMergedBefore || (!copiedSessions.has(session.id) ? session.mergedIntoMainAt : undefined)]));
   const projections: StoryProjectionEntry[] = [];
 
   for (let i = 0; i < messages.length; i++) {
     const current = messages[i];
     if (current.role !== "assistant") continue;
+    if (copiedOrigins.has(JSON.stringify([current.sessionId, current.id]))) continue;
+    const legacyBefore = legacyWatermarks.get(current.sessionId);
+    if (legacyBefore && current.createdAt <= legacyBefore) continue;
     if (options?.afterTimestamp && current.createdAt <= options.afterTimestamp) continue;
 
     if (!current.storySummary && !options?.includeUnmemorized) continue;

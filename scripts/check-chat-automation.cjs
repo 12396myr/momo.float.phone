@@ -7,6 +7,7 @@ const ts = require('typescript');
 require('fake-indexeddb/auto');
 const { window } = require('linkedom').parseHTML('<html><body><div id="root"></div></body></html>');
 Object.assign(global, { window, document: window.document, HTMLElement: window.HTMLElement, Node: window.Node, Event: window.Event, CustomEvent: window.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true });
+global.NodeFilter={SHOW_ELEMENT:1,SHOW_TEXT:4,FILTER_ACCEPT:1,FILTER_REJECT:2,FILTER_SKIP:3};
 const local = new Map();
 global.localStorage = window.localStorage = { getItem: key => local.get(key) ?? null, setItem: (key, value) => local.set(key, value), removeItem: key => local.delete(key), key: i => [...local.keys()][i], get length() { return local.size; } };
 global.requestAnimationFrame = cb => setTimeout(cb, 0); global.cancelAnimationFrame = clearTimeout;
@@ -102,7 +103,7 @@ async function main(){
   Module._load=function(request,parent,...rest){if(request==='next/dynamic')return ()=>function FakeChat(props){return React.createElement('div',{className:'chat-main-content'},React.createElement('div',{'data-reverse-session':session.id,'data-test-top':70},'旧聊天页面'),React.createElement('div',{'data-rp-target':'send'},props.inspectionControl?.draft||''));};return previousLoad.call(this,request,parent,...rest);};
   const requests=[];
   mock('lib/reverse-phone-engine.ts',{
-    requestReverseSection:async(character,scope,kind,data,signal)=>{requests.push(kind);await new Promise(r=>setTimeout(r,130));abort.throwIfAborted(signal);if(kind==='desktop')return {order:['chat','shopping','browser','reading'],reaction:'偷偷看一眼'};if(kind==='chat')return {sessions:[session.id],reaction:'查看聊天'};return {reaction:'这里看过了',amount:0,steps:[]};},
+    requestReverseSection:async(character,scope,kind,data,signal)=>{requests.push(kind);await new Promise(r=>setTimeout(r,kind==='desktop'?750:130));abort.throwIfAborted(signal);if(kind==='desktop')return {order:['chat','shopping','browser','reading'],reaction:'偷偷看一眼'};if(kind==='chat')return {sessions:[session.id],reaction:'查看聊天'};return {reaction:'这里看过了',amount:0,steps:[]};},
     requestReverseChat:async()=>{requests.push('conversation');return {action:'reply',reply:'后台真实代回复',remark:'',reaction:''};}
   });
   await storage.updateReverseSettings(scope,v=>({...v,automation:{...automation.DEFAULT_REVERSE_AUTOMATION,stealth:true,timing:'fixed',intervalHours:24,minGapHours:6},characters:{b:{automation:{stealth:false}}}}));
@@ -112,7 +113,7 @@ async function main(){
   await act(async()=>{runtime.render(React.createElement(ReversePhoneAutomation));await tick();});
   let completed;
   for(let i=0;i<250;i++){await act(async()=>{await new Promise(r=>setTimeout(r,15));});completed=storage.loadReverseSessions(scope).find(s=>s.origin==='stealth'&&s.status==='completed'&&s.events.some(e=>e.text.includes('后台真实代回复')));if(completed&&!host.querySelector('.rp-app'))break;}
-  assert.ok(completed,'Global background runner must finish actual permitted inspection');assert.ok(completed.replay?.length,'Background runner must capture playback frames');
+  assert.ok(completed,'Global background runner must finish actual permitted inspection: '+JSON.stringify({requests,records:storage.loadReverseSessions(scope).map(s=>({status:s.status,origin:s.origin,error:s.error,events:s.events.slice(-2)})),page:host.textContent.slice(-700)}));assert.ok(completed.replay?.length,'Background runner must capture playback frames');
   assert.ok(chat.loadChatMessages(session.id).some(m=>m.content==='后台真实代回复'));assert.equal(requests.includes('invite'),false,'Accepted dialogue/stealth runs do not ask consent twice');
   assert.equal(chat.loadChatMessages(session.id).filter(m=>m.mediaData?.reversePhoneOperationId===completed.id+':notice').length,1);
   assert.equal(host.querySelector('.rp-external-layer'),null,'Stealth inspection must not cover the current app');

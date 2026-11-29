@@ -76,6 +76,7 @@ import {
   createStoryGroup,
   deleteStoryGroup,
   deleteStorySessions,
+  deleteStorySessionsPersisted,
   getStorySessionOwnerKey,
   hydrateStoryStorage,
   loadStoryGroups,
@@ -1429,9 +1430,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
     activateStorySession(session);
   }
 
-  function handleStoryBranchDelete(sessionIds: string[]) {
+  async function handleStoryBranchDelete(sessionIds: string[]) {
     const deletingActive = sessionIds.includes(activeSessionId);
-    deleteStorySessions(sessionIds);
+    await deleteStorySessionsPersisted(sessionIds);
     if (deletingActive) {
       const main = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).find((session) => (session.branchId || "main") === "main");
       if (main) activateStorySession(main);
@@ -1524,13 +1525,12 @@ export function StoryApp({ onClose }: StoryAppProps) {
       .catch((error) => alert(error instanceof Error ? error.message : "导出失败"));
   }
 
-  function handleMergeStoryBranches(sessionIds: string[], deleteSources: boolean) {
-    const result = mergeStoryBranchesIntoMain(activeOwnerType, activeOwnerId, sessionIds);
+  async function handleMergeStoryBranches(sessionIds: string[], deleteSources: boolean) {
+    const result = await mergeStoryBranchesIntoMain(activeOwnerType, activeOwnerId, sessionIds, deleteSources);
     if (!result.mergedSessionIds.length) {
-      alert("所选分线没有可合并的内容；独立剧情和已经合并过的分线不会重复并入主线。");
+      alert("所选分线没有新的待合并内容；独立剧情不参与合并，旧消息不会重复加入。");
       return;
     }
-    if (deleteSources) deleteStorySessions(result.mergedSessionIds);
     setStorageVersion((value) => value + 1);
     alert(`已合并 ${result.mergedSessionIds.length} 条分线、${result.copiedMessageCount} 条剧情消息${deleteSources ? "，原分线已删除" : ""}${result.skippedSessionIds.length ? `；跳过 ${result.skippedSessionIds.length} 条不可合并的剧情` : ""}。`);
   }

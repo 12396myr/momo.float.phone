@@ -20,6 +20,8 @@ import { generateDwellingLayout, generateItemHtml, type DwellingRefreshMode } fr
 import { pinyin } from "pinyin-pro";
 import { getDwellingImageAvailability, generateDwellingRoomImage, cancelDwellingRoomImage } from "@/lib/dwelling-image";
 import { deleteMediaRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
+import { retainImageProducts } from "@/lib/generated-image-products";
+import { useImageRestoreRevision } from "@/components/ui/use-image-restore-revision";
 import { RoomView, type DwellingRoomImageStatus } from "./room-view";
 import { StoryHtmlRenderer } from "@/components/ui/story-html-renderer";
 
@@ -86,6 +88,7 @@ function charChipEn(name: string): string {
 }
 
 export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
+    const restoreRevision = useImageRestoreRevision();
     const [characters, setCharacters] = useState<Character[]>([]);
     const [activeCharId, setActiveCharId] = useState<string | null>(null);
     const [activeRoomIdx, setActiveRoomIdx] = useState(0);
@@ -264,6 +267,8 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         }
 
         if (assetId) {
+            try { await retainImageProducts([{ id: JSON.stringify(["dwelling", charId, roomId, assetId]), source: "dwelling", ownerKey: `single:${charId}`, participantIds: [charId], mediaRef: assetId, title: room.name, description: room.imagePrompt || room.description, roomId, createdAt: new Date().toISOString() }]); }
+            catch { cs.imageErrors[roomId] = "成品索引保存失败，请备份本次图片。"; }
             const old = room.imageAssetId;
             room.imageAssetId = assetId;
             if (old && old !== assetId) void deleteMediaRef(old);
@@ -295,9 +300,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                 if (url) {
                     roomImageUrls.set(ref, url);
                 } else if (cs.layout && cs.layout.rooms.includes(room)) {
-                    // 媒体已丢失：清掉引用，回氛围底并允许重新生成
-                    room.imageAssetId = undefined;
-                    void saveDwellingLayout(activeCharId, cs.layout);
+                    cs.imageErrors[room.id] = "原图尚未恢复，可导入图片专项备份补回，或手动重新生成。";
                 }
                 rerender();
             })();
@@ -307,7 +310,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         if (imageEnabled && imageConfigured && !cs.generatingImageRooms.has(room.id) && !cs.imageErrors[room.id]) {
             void handleGenerateRoomImage(activeCharId, room.id);
         }
-    }, [activeCharId, activeRoomIdx, imageEnabled, imageConfigured, visible, csForImage, roomForImage, handleGenerateRoomImage]);
+    }, [activeCharId, activeRoomIdx, imageEnabled, imageConfigured, visible, csForImage, roomForImage, handleGenerateRoomImage, restoreRevision]);
 
     function openItemDetail(room: DwellingRoom, furniture: DwellingFurniture, item: DwellingFurnitureItem, html: string) {
         setItemDetail({

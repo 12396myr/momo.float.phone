@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { retainImageProducts } from "@/lib/generated-image-products";
 import { generateStoryIllustrationImage } from "@/lib/story-illustration";
 import { loadStoryGlobalSettings, loadStorySessions, saveStoryIllustration, storyReplyVersion,
   type StoryIllustrationDetails, type StoryMessage } from "@/lib/story-storage";
@@ -25,6 +26,10 @@ export function useStoryIllustrations(onChange: (sessionId: string) => void) {
     try {
       const mediaRef = await generateStoryIllustrationImage(session.characterId, details, extraPrompt, job.signal);
       if (job.signal.aborted) return;
+      await retainImageProducts([{ id: JSON.stringify([message.id, version.id, mediaRef]), source: "story", mediaRef,
+        ownerKey: `${session.ownerType || "single"}:${session.ownerId || session.characterId}`,
+        participantIds: session.participantIds ?? [session.characterId], title: session.branchName || session.title || "剧情图片",
+        description: details.description, createdAt: new Date().toISOString(), sessionId: session.id, messageId: message.id, versionId: version.id }]);
       if (!saveStoryIllustration(message.id, version.id, version.rawContent, { state: "ready", mediaRef, details })) {
         throw new Error("这条剧情已改动，请重新打开图片。");
       }

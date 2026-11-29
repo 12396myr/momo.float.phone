@@ -919,6 +919,11 @@ const DEFAULT_CHAT_APP_SETTINGS: ChatAppSettings = {
 let _contactsCache: ChatContact[] = [];
 let _sessionsCache: ChatSession[] = [];
 let _messagesCache: ChatMessage[] = [];
+export function refreshChatImageRecord(row: ChatMessage) {
+    _messagesCache = _messagesCache.map(message => message.id === row.id ? { ...message, mediaUrl:row.mediaUrl,
+        mediaData:{...message.mediaData,...row.mediaData} } : message);
+    if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent("chat-messages-updated",{detail:{sessionId:row.sessionId}}));
+}
 let _nextMessageOrderCache = new Map<string, number>();
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;

@@ -8,6 +8,7 @@ import { addChatFavorite } from "@/lib/favorites-storage";
 import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import { formatIsoDate } from "@/lib/calendar-utils";
 import { MediaPreviewOverlay } from "./media-preview-overlay";
+import { useImageRestoreRevision } from "@/components/ui/use-image-restore-revision";
 import { MessageBubble } from "./message-bubble";
 
 export type HistoryMediaKind = "image" | "audio";
@@ -21,6 +22,7 @@ export function matchesHistoryMedia(message: ChatMessage, kind: HistoryMediaKind
 function HistoryImage({ url, onOpen, onFavorite }: {
     url: string; onOpen: () => void; onFavorite: () => Promise<void>;
 }) {
+    const restoreRevision = useImageRestoreRevision();
     const [near, setNear] = useState(false);
     const [source, setSource] = useState("");
     const [failed, setFailed] = useState(false);
@@ -49,7 +51,7 @@ function HistoryImage({ url, onOpen, onFavorite }: {
             else if (objectUrl) URL.revokeObjectURL(objectUrl);
         }).catch(() => { if (live) setFailed(true); });
         return () => { live = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-    }, [near, url]);
+    }, [near, url, restoreRevision]);
 
     return <>
         <button type="button" className="chat-history-image" ref={button} aria-label="预览图片" onClick={() => {

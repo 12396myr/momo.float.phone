@@ -293,6 +293,7 @@ async function exportIndexedDbSource(
   excludeMedia = false,
   imageCutoffMs?: number,
   transform?: ExportRecordTransform,
+  retainMedia?: (value:any,storeName:string)=>boolean,
 ): Promise<IndexedDbSourceBackup> {
   const db = await openDb(source.dbName);
   if (!db) {
@@ -349,7 +350,7 @@ async function exportIndexedDbSource(
         if (value === undefined) continue;
         records.push({
           key: await serializeValue(record.key),
-          value: await serializeValue(value, collector, { excludeMedia }),
+          value: await serializeValue(value, collector, { excludeMedia:excludeMedia&&!retainMedia?.(value,storeName) }),
         });
       }
 
@@ -435,8 +436,9 @@ export async function exportSource(
   excludeMedia = false,
   imageCutoffMs?: number,
   transform?: ExportRecordTransform,
+  retainMedia?: (value:any,storeName:string)=>boolean,
 ): Promise<SourceBackup> {
-  if (source.type === "indexeddb") return exportIndexedDbSource(source, collector, excludeMedia, imageCutoffMs, transform);
+  if (source.type === "indexeddb") return exportIndexedDbSource(source, collector, excludeMedia, imageCutoffMs, transform,retainMedia);
   if (source.type === "kv") return exportKvSource(source, collector);
   return exportLocalStorageSource(source, collector);
 }

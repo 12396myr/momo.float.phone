@@ -14,6 +14,7 @@ import {
 import { Avatar } from "@/components/ui/primitives";
 import type { Character } from "@/lib/character-types";
 import type { StoryGroup, StorySession } from "@/lib/story-storage";
+import { pendingStoryBranchIds } from "@/lib/story-storage";
 import { fileToUserAvatarDataUrl } from "@/lib/user-avatar-image";
 
 export type StoryBranchCreateInput = {
@@ -38,12 +39,12 @@ type StoryPaginationManagerProps = {
   onGroupDelete: (groupId: string) => void;
   onSessionSelect: (sessionId: string) => void;
   onBranchCreate: (input: StoryBranchCreateInput) => void | Promise<void>;
-  onBranchDelete: (sessionIds: string[]) => void;
+  onBranchDelete: (sessionIds: string[]) => void | Promise<void>;
   onSessionUpdate: (sessionId: string, updates: Partial<StorySession>) => void;
   onExportSession: (sessionId: string) => void;
   onExportSessions: (sessionIds: string[]) => void;
   onExportAll: () => void;
-  onMergeBranches: (sessionIds: string[], deleteSources: boolean) => void;
+  onMergeBranches: (sessionIds: string[], deleteSources: boolean) => void | Promise<void>;
   onCloseCatalog?: () => void;
 };
 
@@ -85,6 +86,8 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
   const [branchesExpanded, setBranchesExpanded] = useState(true);
   const [independentExpanded, setIndependentExpanded] = useState(true);
   const [mergeConfirmOpen, setMergeConfirmOpen] = useState(false);
+  const [merging, setMerging] = useState(false), [mergeError, setMergeError] = useState("");
+  const mergeLock = useRef(false);
   const [deleteMergedBranches, setDeleteMergedBranches] = useState(true);
   const [tagDraft, setTagDraft] = useState("");
   const storyAvatarInputRef = useRef<HTMLInputElement>(null);
@@ -120,13 +123,15 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     setBatchAction(action);
     setBatchSelection([]);
     setBatchMenuOpen(false);
+    setMergeError("");
   };
 
-  const finishBatchAction = () => {
+  const finishBatchAction = async () => {
     if (!batchAction || !batchSelection.length) return;
     if (batchAction === "delete") {
       if (!window.confirm(`删除选中的 ${batchSelection.length} 条分线？消息也会一并删除。`)) return;
-      props.onBranchDelete(batchSelection);
+      try { await props.onBranchDelete(batchSelection); }
+      catch (cause) { setMergeError(cause instanceof Error ? cause.message : "删除失败，请重试。"); return; }
     } else if (batchAction === "export") {
       props.onExportSessions(batchSelection);
     } else {
@@ -138,11 +143,14 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     setBatchAction(null);
   };
 
-  const confirmMergeBranches = () => {
-    props.onMergeBranches(batchSelection, deleteMergedBranches);
-    setMergeConfirmOpen(false);
-    setBatchSelection([]);
-    setBatchAction(null);
+  const confirmMergeBranches = async () => {
+    if (mergeLock.current) return;
+    mergeLock.current = true; setMerging(true); setMergeError("");
+    try {
+      await props.onMergeBranches(batchSelection, deleteMergedBranches);
+      setMergeConfirmOpen(false); setBatchSelection([]); setBatchAction(null);
+    } catch (cause) { setMergeError(cause instanceof Error ? cause.message : "合并失败，请重试。"); }
+    finally { mergeLock.current = false; setMerging(false); }
   };
 
   const openGroupModal = () => {
@@ -321,7 +329,14 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
             <span><strong>分线剧情</strong><small>{Math.max(0, props.sessions.length - 1)} 条分线 · 打开目录管理</small></span>
             <ChevronRightIcon width={16} />
           </button>
+          <button type="button" disabled={merging} onClick={() => {
+            const ids = pendingStoryBranchIds(props.sessions);
+            if (!ids.length) { setMergeError("暂无待合并的普通分线内容。"); return; }
+            setBatchSelection(ids); setDeleteMergedBranches(true); setMergeError(""); setMergeConfirmOpen(true);
+          }}><span><strong>一键合并全部待合并分线到主线</strong><small>当前角色或多人组 · 独立剧情不参与</small></span><ChevronRightIcon width={16}/></button>
+          <button type="button" onClick={() => { setCatalogOpen(true); beginBatchAction("delete"); }}><span><strong>删除分线</strong><small>选择分线并确认删除，不删除生图成品</small></span><TrashIcon width={16}/></button>
         </div>
+        {mergeError && !mergeConfirmOpen && <p role="alert" className="story-settings-note">{mergeError}</p>}
       </section>
 
       </>}
@@ -375,6 +390,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
                   <button type="button" disabled={!batchSelection.length} onClick={finishBatchAction}>完成（{batchSelection.length}）</button>
                 </div>
               ) : null}
+              {mergeError && !mergeConfirmOpen && <p role="alert" className="story-settings-note">{mergeError}</p>}
               <label className="story-directory-search">
                 <MagnifyingGlassIcon width={16} />
                 <input value={catalogSearch} onChange={(event) => setCatalogSearch(event.target.value)} placeholder="搜索剧情标题" />
@@ -404,15 +420,16 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
       ) : null}
 
       {mergeConfirmOpen ? (
-        <div className="story-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setMergeConfirmOpen(false); }}>
+        <div className="story-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !merging) setMergeConfirmOpen(false); }}>
           <section className="story-dialog" role="dialog" aria-modal="true" aria-label="合并分线到主线">
-            <header><strong>合并到主线</strong><button type="button" onClick={() => setMergeConfirmOpen(false)}><XMarkIcon width={16} /></button></header>
+            <header><strong>合并到主线</strong><button type="button" disabled={merging} onClick={() => setMergeConfirmOpen(false)}><XMarkIcon width={16} /></button></header>
             <p className="story-settings-note">将选中的 {batchSelection.length} 条分线按剧情时间统一合并到主线，不会合并到其他分线。</p>
             <label className="story-settings-toggle-row">
               <span><strong>合并后删除原分线</strong><small>确认主线保存成功后再删除；合并失败时会完整保留原分线</small></span>
-              <input type="checkbox" checked={deleteMergedBranches} onChange={(event) => setDeleteMergedBranches(event.target.checked)} />
+              <input type="checkbox" disabled={merging} checked={deleteMergedBranches} onChange={(event) => setDeleteMergedBranches(event.target.checked)} />
             </label>
-            <footer><button type="button" onClick={() => setMergeConfirmOpen(false)}>取消</button><button type="button" className="story-settings-primary" onClick={confirmMergeBranches}>{deleteMergedBranches ? "合并并删除原分线" : "合并到主线"}</button></footer>
+            {mergeError && <p role="alert" className="story-settings-note">{mergeError}</p>}
+            <footer><button type="button" disabled={merging} onClick={() => setMergeConfirmOpen(false)}>取消</button><button type="button" disabled={merging} className="story-settings-primary" onClick={() => void confirmMergeBranches()}>{merging ? "正在合并…" : deleteMergedBranches ? "合并并删除原分线" : "合并到主线"}</button></footer>
           </section>
         </div>
       ) : null}
